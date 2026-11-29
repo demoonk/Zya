@@ -974,10 +974,18 @@ impl Engine {
 
     fn number_punct_decision(&self, token: &str) -> Option<Decision> {
         let chars: Vec<char> = token.chars().collect();
-        if chars.iter().any(|c| crate::layout::is_cyrillic(*c))
-            && !chars
+        // The punctuation letter has to be the *only* Cyrillic letter in the
+        // token. "6б1" is "6,1"; "поздравляю1" is a real word that happens to
+        // touch a digit, and converting its «ю» produced "поздравля.1".
+        let cyrlic: Vec<char> = chars
+            .iter()
+            .copied()
+            .filter(|c| crate::layout::is_cyrillic(*c))
+            .collect();
+        if cyrlic.is_empty()
+            || cyrlic
                 .iter()
-                .any(|c| matches!(c, 'б' | 'ю' | 'ж' | 'Б' | 'Ю' | 'Ж'))
+                .any(|&c| !matches!(c, 'б' | 'ю' | 'ж' | 'Б' | 'Ю' | 'Ж'))
         {
             return None;
         }
@@ -1501,6 +1509,17 @@ mod tests {
 
     fn engine() -> Engine {
         Engine::new(Model::load().unwrap(), Config::default())
+    }
+
+    /// L-41: when the hook misread Shift+1 as the digit "1", "поздравляю!" became
+    /// "поздравляю1" and the number-punctuation rule punctuated the «ю». A digit
+    /// glued to a real Russian word is not a decimal separator.
+    #[test]
+    fn a_digit_after_a_real_word_is_not_punctuation() {
+        let e = engine();
+        for token in ["поздравляю", "поздравляю!", "поздравляю1", "поздравляю1!", "спасибо!", "понял!", "живёт2", "колю", "100руб"] {
+            assert!(e.decide(token).is_none(), "{token} must be left alone");
+        }
     }
 
     #[test]

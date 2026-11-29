@@ -60,6 +60,9 @@ pub fn make_dpi_aware() {
 const RU_LANGID: u32 = 0x0419;
 const EN_LANGID: u32 = 0x0409;
 const DOWN_MASK: i16 = -32768; // 0x8000: "key is down" bit of GetAsyncKeyState
+// Bits of a GetKeyboardState byte, as ToUnicodeEx expects them.
+const KEY_DOWN: u8 = 0x80;
+const KEY_TOGGLE: u8 = 0x01;
 /// Base of the tag we put on every event we inject ourselves, so the hook can
 /// tell its own keystrokes apart from the user's.
 ///
@@ -628,16 +631,23 @@ pub fn verbose() -> bool {
 
 unsafe fn state_array(a: &App) -> [u8; 256] {
     let mut s = [0u8; 256];
+    // L-41: `ToUnicodeEx` reads this array in `GetKeyboardState` format, where
+    // bit 7 means "the key is physically down" and bit 0 is the toggle state.
+    // Writing a bare `1` (what this function used to do) is read as "not
+    // pressed", so every Shift+<key> came back unshifted: Shift+1 was tracked as
+    // the digit "1" instead of "!", and "поздравляю!" turned into
+    // "поздравляю1" -> "поздравля.1". Only the alphabetic case was patched after
+    // the fact (see the normalisation below); punctuation was not.
     for vk in MODIFIERS {
         // Prefer the state the hook observed itself, per physical key;
         // GetAsyncKeyState can lag or report 0 inside a low-level hook.
         if a.mods.exact(vk) || is_down(vk) {
-            s[vk as usize] = 1;
+            s[vk as usize] = KEY_DOWN | KEY_TOGGLE;
         }
     }
     // ToUnicodeEx also looks at the generic VK_SHIFT byte for the shift state.
     if a.mods.shift() || is_down(VK_SHIFT.0) {
-        s[VK_SHIFT.0 as usize] = 1;
+        s[VK_SHIFT.0 as usize] = KEY_DOWN | KEY_TOGGLE;
     }
     // L-19: Caps Lock is a toggle, and the low bit of GetKeyState is exactly that
     // toggle state. GetAsyncKeyState's low bit means "was pressed at some point
@@ -1611,6 +1621,12 @@ impl Drop for ClipboardGesture {
     fn drop(&mut self) {
         GESTURE_BUSY.store(false, std::sync::atomic::Ordering::Relaxed);
     }
+}
+
+/// True while a manual gesture (selection rewrite, undo) still owns the
+/// keystroke stream. Tests and diagnostics use it to wait for one to finish.
+pub fn gesture_busy() -> bool {
+    GESTURE_BUSY.load(std::sync::atomic::Ordering::Relaxed)
 }
 
 /// What a manual gesture is bound to. The same combination can be bound to both
@@ -2590,8 +2606,10 @@ unsafe extern "system" fn hook_proc(code: i32, wparam: WPARAM, lparam: LPARAM) -
     // A typed character puts the caret back at the end of the tracked token, so
     // the mouse click that made the caret position unknown no longer counts.
     CARET_SUSPECT.store(false, Ordering::Relaxed);
-    // ToUnicodeEx inside a low-level hook does not always honour the shift
-    // state, so normalise letter case from the modifiers we tracked ourselves.
+    // Belt and braces: if a Shift press happened before the hook was installed
+    // (or in a program the hook never saw), the state array has no bit for it
+    // and ToUnicodeEx returns the unshifted character. The tracked modifiers are
+    // the only trustworthy record of Shift in a hook.
     if a.mods.shift() && c.is_alphabetic() {
         c = c.to_uppercase().next().unwrap_or(c);
     }
@@ -3614,5 +3632,28 @@ mod tests {
             ClipboardGesture::try_acquire().is_some(),
             "the latch must release when the guard is dropped"
         );
+    }
+
+    // L-41: ToUnicodeEx reads the state array in GetKeyboardState format. A bare
+    // `1` is "not pressed", which made every Shift+key come back unshifted:
+    // "поздравляю!" was tracked as "поздравляю1" and then rewritten to
+    // "поздравля.1". These tests pin the two halves of that mistake.
+    #[test]
+    fn a_shift_bit_in_the_state_array_reaches_tounicodeex() {
+        unsafe {
+            let hkl = GetKeyboardLayout(0);
+            let mut held = [0u8; 256];
+            held[VK_LSHIFT.0 as usize] = KEY_DOWN | KEY_TOGGLE;
+            held[VK_SHIFT.0 as usize] = KEY_DOWN | KEY_TOGGLE;
+            let mut bare = [0u8; 256];
+            bare[VK_LSHIFT.0 as usize] = 1;
+            bare[VK_SHIFT.0 as usize] = 1;
+
+            assert_eq!(char_in_layout(0x31, 1, &held, hkl), Some('!'));
+            assert_eq!(char_in_layout(0x31, 1, &bare, hkl), Some('1'));
+            // Letters too: the old code patched the case by hand afterwards.
+            assert_eq!(char_in_layout(0x41, 1, &held, hkl), Some('A'));
+            assert_eq!(char_in_layout(0x41, 1, &bare, hkl), Some('a'));
+        }
     }
 }

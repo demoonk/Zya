@@ -266,6 +266,14 @@ unsafe fn press_hotkey(h: win::Hotkey) {
 /// would silently send the corrected text somewhere else.
 unsafe fn press_hotkey_in(edit: HWND, h: win::Hotkey) {
     focus_edit(edit);
+    // A gesture that is still running swallows the next hotkey on purpose. The
+    // harness must not race with it, or a test blames the engine for a wait.
+    for _ in 0..40 {
+        if !win::gesture_busy() {
+            break;
+        }
+        pump_ms(100);
+    }
     pump_ms(200);
     press_hotkey(h);
 }
@@ -803,6 +811,13 @@ unsafe fn click_to_foreground(hwnd: HWND) {
 }
 
 unsafe fn focus_edit(edit: HWND) -> bool {
+    // L-32 taught the engine to distrust a mouse click. The harness used to
+    // click on every focus attempt, which made every Break test fail for the
+    // wrong reason: the click really does move the caret. If the control is
+    // already focused there is nothing to do.
+    if is_focused(edit) {
+        return true;
+    }
     let root = root_of(edit);
     for i in 0..12 {
         pump_ms(120);
@@ -1105,7 +1120,9 @@ pub fn window_test() -> anyhow::Result<()> {
         pump_ms(900);
         let probe = text_of(edit);
         set_text(edit, "");
-        if probe.trim() != "ghbdtn" {
+        // A resident switcher rewrites this word into Cyrillic. A duplicated
+        // letter ("ghbbdtn") is only a key-repeat artefact of the test itself.
+        if probe.chars().any(|c| crate::layout::is_cyrillic(c)) {
             println!(
                 "diag: другой перехватчик клавиатуры уже работает (он превратил \"ghbdtn\" в {:?}). \
                 Два экземпляра переключают одно и то же слово дважды. Завершите предыдущий: \
@@ -1941,9 +1958,108 @@ pub fn window_test() -> anyhow::Result<()> {
             println!("test 25: skipped, the English layout could not be selected");
         }
 
+        // 26. L-41: the exclamation mark. "поздравляю!" typed on the Russian
+        // layout must stay exactly as it is. If the state array handed to
+        // ToUnicodeEx marks Shift as `1` instead of "physically down", Shift+1
+        // comes back as the digit 1, the token is "поздравляю1", and the number
+        // rule turns the "ю" into a dot: "поздравля.1".
+        win::set_auto(true);
+        set_text(edit, "");
+        focus_edit(edit);
+        if ensure_layout(edit, 0x0419) {
+            // Physical keys of "поздравляю" on the Russian layout.
+            type_into(edit, "gjplhfdkz.", 60);
+            pump_ms(200);
+            press_key('!');
+            pump_ms(700);
+            let shout = text_of(edit);
+            println!("test 26: \"поздравляю!\" typed with the RU layout -> {shout:?}");
+            assert_eq!(
+                shout, "поздравляю!",
+                "the exclamation was tracked as a digit and rewritten"
+            );
+        } else {
+            println!("test 26: skipped, could not select the RU layout");
+        }
+
         win::remove_hook();
         let _ = DestroyWindow(edit);
         println!("window test ok");
+        Ok(())
+    }
+}
+
+/// L-41, isolated: "поздравляю!" typed on the Russian layout must survive the
+/// hook byte for byte. Shift+1 is the case that used to come back as the digit
+/// `1`: ToUnicodeEx reads the state array in GetKeyboardState format, where bit
+/// 7 means "physically down" and bit 0 means "toggle". A bare `1` in the array
+/// is read as "not pressed", so the exclamation was tracked as a digit and the
+/// number rule turned "поздравляю1" into "поздравля.1".
+pub fn exclamation_test() -> anyhow::Result<()> {
+    unsafe {
+        let cls: Vec<u16> = "ZyaBang".encode_utf16().chain(std::iter::once(0)).collect();
+        if RegisterClassW(&WNDCLASSW {
+            lpfnWndProc: Some(demo_wndproc),
+            lpszClassName: windows::core::PCWSTR(cls.as_ptr()),
+            ..Default::default()
+        }) == 0
+        {
+            return Err(anyhow::anyhow!("RegisterClassW failed"));
+        }
+        let edit = CreateWindowExW(
+            WINDOW_EX_STYLE(0),
+            windows::core::PCWSTR(
+                "EDIT"
+                    .encode_utf16()
+                    .chain(std::iter::once(0))
+                    .collect::<Vec<u16>>()
+                    .as_ptr(),
+            ),
+            windows::core::PCWSTR(
+                "zя bang test"
+                    .encode_utf16()
+                    .chain(std::iter::once(0))
+                    .collect::<Vec<u16>>()
+                    .as_ptr(),
+            ),
+            WINDOW_STYLE(WS_OVERLAPPEDWINDOW.0 | 0x0004 | 0x0040),
+            0,
+            0,
+            420,
+            260,
+            None,
+            None,
+            None,
+            None,
+        )?;
+        let _ = ShowWindow(edit, SW_SHOW);
+        pump_ms(600);
+        win::install_hook()?;
+        win::set_auto(true);
+        focus_edit(edit);
+        set_text(edit, "");
+        pump_ms(300);
+        if !ensure_layout(edit, 0x0419) {
+            println!("bang test: could not select the RU layout");
+        } else {
+            // Physical keys of "поздравляю" on the Russian layout, then Shift+1.
+            for c in "gjplhfdkz.".chars() {
+                press_key(c);
+                pump_ms(60);
+            }
+            pump_ms(300);
+            press_key('!');
+            pump_ms(900);
+            let shout = text_of(edit);
+            println!("bang test: {shout:?}");
+            assert_eq!(
+                shout, "поздравляю!",
+                "the exclamation was tracked as a digit and rewritten"
+            );
+        }
+        win::remove_hook();
+        let _ = DestroyWindow(edit);
+        println!("bang test ok");
         Ok(())
     }
 }

@@ -1341,6 +1341,7 @@ fn main() -> anyhow::Result<()> {
             println!("{keys} -> {out}  ({sw} переключений)");
         }
         "wintest" => demo::window_test()?,
+        "bangtest" => demo::exclamation_test()?,
         "passive" => demo::passive_probe()?,
         "focustest" => demo::focus_test()?,
         "notepadtest" => demo::notepad_test()?,
