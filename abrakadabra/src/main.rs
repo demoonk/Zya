@@ -190,7 +190,7 @@ fn notify_resident() {
     }
 }
 
-fn startup_log(msg: &str) {
+pub fn startup_log(msg: &str) {
     let dir = config::config_dir();
     let _ = std::fs::create_dir_all(&dir);
     let path = dir.join("startup.log");
@@ -1158,6 +1158,7 @@ fn main() -> anyhow::Result<()> {
                 Ok(h) => {
                     startup_log("zя: значок в трее создан");
                     tray::keep_alive();
+                    tray::start_watchdog();
                     Some(h)
                 }
                 Err(e) => {
@@ -1246,6 +1247,248 @@ fn main() -> anyhow::Result<()> {
                 tray::detach(h);
             }
             win::remove_hook();
+        }
+        "traystall" => {
+            // Reproduce the reported tray stall: a resident copy with the hook
+            // plus a heartbeat that pokes the icon and watches the beat.
+            startup_log("zя: traystall");
+            let h = tray::attach()?;
+            win::install_hook()?;
+            win::start_focus_guard();
+            let raw = h.0 as usize;
+            std::thread::spawn(move || {
+                for i in 0..12 {
+                    std::thread::sleep(std::time::Duration::from_millis(2000));
+                    let window = windows::Win32::Foundation::HWND(raw as *mut std::ffi::c_void);
+                    let before = tray::loop_beat();
+                    tray::poke_right_click(window);
+                    std::thread::sleep(std::time::Duration::from_millis(1200));
+                    let after = tray::loop_beat();
+                    println!(
+                        "poke {i}: beat {before} -> {after} hook={} events={}",
+                        win::hook_installed(),
+                        win::event_count()
+                    );
+                    if after == before {
+                        println!("STALL: the tray window procedure stopped dispatching");
+                        break;
+                    }
+                }
+            });
+            win::run_message_loop();
+            tray::detach(h);
+        }
+        "traymodal" => {
+            // Reproduce the modal-menu stall: the popup is tracked on the tray
+            // thread, a side thread watches the heartbeat and then closes the
+            // popup. If the beat stops while the modal loop runs, the tray loop
+            // - and the keyboard hook installed on it - is dead until the menu
+            // is released.
+            startup_log("zя: traymodal");
+            let h = tray::attach()?;
+            win::install_hook()?;
+            win::start_focus_guard();
+            tray::start_watchdog();
+            std::thread::spawn(move || {
+                for i in 0..8 {
+                    std::thread::sleep(std::time::Duration::from_millis(1000));
+                    let beat = tray::loop_beat();
+                    println!("modal tick {i}: beat {beat} hook={}", win::hook_installed());
+                }
+                println!("modal: закрываю всплывающее меню");
+                tray::close_menus();
+            });
+            unsafe {
+                let _ = windows::Win32::UI::WindowsAndMessaging::ShowWindow(
+                    h,
+                    windows::Win32::UI::WindowsAndMessaging::SW_SHOW,
+                );
+            }
+            let started = std::time::Instant::now();
+            tray::show_menu_blocking(h);
+            println!(
+                "modal: TrackPopupMenu вернулся через {} мс, beat {}",
+                started.elapsed().as_millis(),
+                tray::loop_beat()
+            );
+            tray::detach(h);
+        }
+        "hookmodal" => {
+            // Measure whether the keyboard hook keeps receiving events while the
+            // tray menu's modal loop is running on the tray thread.
+            startup_log("zя: hookmodal");
+            let h = tray::attach()?;
+            win::install_hook()?;
+            let base = win::event_count();
+            std::thread::spawn(move || {
+                for i in 0..12 {
+                    std::thread::sleep(std::time::Duration::from_secs(1));
+                    unsafe {
+                        use windows::Win32::UI::Input::KeyboardAndMouse::{
+                            SendInput, INPUT, INPUT_0, INPUT_KEYBOARD, KEYBDINPUT,
+                            KEYBD_EVENT_FLAGS, VK_A,
+                        };
+                        let input = INPUT {
+                            r#type: INPUT_KEYBOARD,
+                            Anonymous: INPUT_0 {
+                                ki: KEYBDINPUT {
+                                    wVk: VK_A,
+                                    wScan: 0,
+                                    dwFlags: KEYBD_EVENT_FLAGS(0),
+                                    time: 0,
+                                    dwExtraInfo: 0,
+                                },
+                            },
+                        };
+                        let sent = SendInput(&[input], std::mem::size_of::<INPUT>() as i32);
+                        println!(
+                            "hook tick {i}: sent {sent} events {} beat {}",
+                            win::event_count() - base,
+                            tray::loop_beat()
+                        );
+                    }
+                }
+            });
+            std::thread::spawn(|| {
+                std::thread::sleep(std::time::Duration::from_secs(9));
+                tray::close_menus();
+            });
+            std::thread::sleep(std::time::Duration::from_secs(3));
+            unsafe {
+                let _ = windows::Win32::UI::WindowsAndMessaging::ShowWindow(
+                    h,
+                    windows::Win32::UI::WindowsAndMessaging::SW_SHOW,
+                );
+            }
+            tray::show_menu_blocking(h);
+            std::thread::sleep(std::time::Duration::from_secs(3));
+            println!("hookmodal: меню закрылось, events {}", win::event_count() - base);
+            tray::detach(h);
+        }
+        "trayheal" => {
+            // Deliberately wedge the tray thread (no message pumping at all) and
+            // check that the watchdog notices and rebuilds the icon elsewhere.
+            startup_log("zя: trayheal");
+            let h = tray::attach()?;
+            win::install_hook()?;
+            win::start_focus_guard();
+            tray::start_watchdog();
+            println!("heal: значок {h:?}, beat {}", tray::loop_beat());
+            std::thread::spawn(move || {
+                for i in 0..20 {
+                    std::thread::sleep(std::time::Duration::from_secs(1));
+                    println!("heal tick {i}: beat {}", tray::loop_beat());
+                }
+                println!("heal: итоговый beat {}", tray::loop_beat());
+                std::process::exit(0);
+            });
+            // The wedge: this thread owns the tray window and the hook, and never
+            // reads a message again.
+            loop {
+                std::thread::sleep(std::time::Duration::from_secs(1));
+            }
+        }
+        "menuside" => {
+            // The real shape of the fix: the tray thread runs the message loop,
+            // the modal menu runs on its own thread. Watch both with gdb.
+            startup_log("zя: menuside");
+            let h = tray::attach()?;
+            win::install_hook()?;
+            win::start_focus_guard();
+            tray::start_watchdog();
+            let raw = h.0 as usize;
+            std::thread::spawn(move || {
+                let window = windows::Win32::Foundation::HWND(raw as *mut std::ffi::c_void);
+                unsafe {
+                    let _ = windows::Win32::UI::WindowsAndMessaging::ShowWindow(
+                        window,
+                        windows::Win32::UI::WindowsAndMessaging::SW_SHOW,
+                    );
+                }
+                std::thread::sleep(std::time::Duration::from_secs(2));
+                tray::poke_right_click(window);
+            });
+            win::run_message_loop();
+        }
+        "menuthread" => {
+            // Prove the design: the modal menu runs on its own thread while the
+            // tray thread keeps pumping messages.
+            startup_log("zя: menuthread");
+            let h = tray::attach()?;
+            win::install_hook()?;
+            win::start_focus_guard();
+            tray::start_watchdog();
+            let raw = h.0 as usize;
+            std::thread::spawn(move || {
+                let window = windows::Win32::Foundation::HWND(raw as *mut std::ffi::c_void);
+                unsafe {
+                    let _ = windows::Win32::UI::WindowsAndMessaging::ShowWindow(
+                        window,
+                        windows::Win32::UI::WindowsAndMessaging::SW_SHOW,
+                    );
+                }
+                println!("menu thread: открываю меню");
+                tray::show_menu_blocking(window);
+                println!("menu thread: меню закрылось, beat {}", tray::loop_beat());
+            });
+            for i in 0..10 {
+                std::thread::sleep(std::time::Duration::from_secs(1));
+                println!(
+                    "tray thread tick {i}: beat {} busy={} hook={}",
+                    tray::loop_beat(),
+                    tray::menu_busy(),
+                    win::hook_installed()
+                );
+            }
+            tray::close_menus();
+            std::thread::sleep(std::time::Duration::from_secs(1));
+            tray::detach(h);
+        }
+        "traynest" => {
+            // The real click path: every right click goes through `show_menu`,
+            // which must not block the tray thread. Poke twice so the second
+            // click lands while the first menu is still open.
+            startup_log("zя: traynest");
+            let h = tray::attach()?;
+            win::install_hook()?;
+            win::start_focus_guard();
+            tray::start_watchdog();
+            let raw = h.0 as usize;
+            std::thread::spawn(move || {
+                let window = windows::Win32::Foundation::HWND(raw as *mut std::ffi::c_void);
+                for i in 0..12 {
+                    std::thread::sleep(std::time::Duration::from_millis(1000));
+                    if i == 2 || i == 3 {
+                        println!("nest: poke {i}");
+                        tray::poke_right_click(window);
+                    }
+                    println!(
+                        "nest tick {i}: beat {} busy={} hook={}",
+                        tray::loop_beat(),
+                        tray::menu_busy(),
+                        win::hook_installed()
+                    );
+                }
+                println!("nest: закрываю всплывающие меню");
+                tray::close_menus();
+            });
+            unsafe {
+                let _ = windows::Win32::UI::WindowsAndMessaging::ShowWindow(
+                    h,
+                    windows::Win32::UI::WindowsAndMessaging::SW_SHOW,
+                );
+            }
+            let started = std::time::Instant::now();
+            tray::poke_right_click(h);
+            while tray::menu_busy() && started.elapsed().as_secs() < 12 {
+                std::thread::sleep(std::time::Duration::from_millis(100));
+            }
+            println!(
+                "nest: меню отработало за {} мс, beat {}",
+                started.elapsed().as_millis(),
+                tray::loop_beat()
+            );
+            tray::detach(h);
         }
         "menutest" => {
             tray::menu_probe();

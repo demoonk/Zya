@@ -7,11 +7,16 @@
 //! size that still fits the icon, straight into a transparent icon resource:
 //! white text in dark theme, black text in light theme, without a colored plate.
 
-use std::sync::atomic::{AtomicBool, AtomicU8, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicU8, AtomicUsize, Ordering};
 use std::sync::{Mutex, OnceLock};
 
 use windows::core::PCWSTR;
-use windows::Win32::Foundation::{COLORREF, HWND, LPARAM, LRESULT, POINT, SIZE, WPARAM};
+use windows::Win32::Foundation::{
+    COLORREF, HWND, LPARAM, LRESULT, POINT, SIZE, WPARAM,
+};
+use windows::Win32::System::Threading::{
+    GetCurrentProcess, GetGuiResources, GR_GDIOBJECTS, GR_USEROBJECTS,
+};
 use windows::Win32::Graphics::Gdi::{
     ANTIALIASED_QUALITY, BITMAPINFO, BITMAPINFOHEADER, CreateCompatibleBitmap, CreateCompatibleDC,
     CreateFontW, DeleteDC, DeleteObject, DIB_RGB_COLORS, FONT_CHARSET, FONT_CLIP_PRECISION,
@@ -24,10 +29,11 @@ use windows::Win32::UI::Shell::{
 };
 use windows::Win32::UI::WindowsAndMessaging::{
     AppendMenuW, CreateIconFromResourceEx, CreatePopupMenu, CreateWindowExW, DefWindowProcW,
-    DestroyIcon, DestroyMenu, DestroyWindow, GetCursorPos, PostMessageW, RegisterClassW,
-    SetForegroundWindow, ShowWindow, TrackPopupMenu, HICON, IMAGE_FLAGS, MF_CHECKED, MF_STRING,
-    SW_HIDE, TPM_LEFTALIGN, TPM_RETURNCMD, TPM_RIGHTBUTTON, WINDOW_EX_STYLE, WM_CLOSE, WM_COMMAND,
-    WM_DESTROY, WM_NULL, WM_APP, WNDCLASSW, WS_OVERLAPPEDWINDOW,
+    DestroyIcon, DestroyMenu, DestroyWindow, FindWindowExW, GetCursorPos, GetWindowThreadProcessId,
+    KillTimer, PostMessageW, RegisterClassW, SetForegroundWindow, SetTimer, ShowWindow,
+    TrackPopupMenu, DispatchMessageW, HICON, IMAGE_FLAGS, MF_CHECKED, MF_STRING, MSG, PeekMessageW,
+    PM_REMOVE, SW_HIDE, TPM_LEFTALIGN, TPM_RETURNCMD, TPM_RIGHTBUTTON, WINDOW_EX_STYLE, WM_CLOSE,
+    WM_COMMAND, WM_DESTROY, WM_NULL, WM_APP, WNDCLASSW, WS_OVERLAPPEDWINDOW,
 };
 
 // `GetDpiForWindow` lives in `Win32::UI::HiDpi`, which this crate's Cargo.toml
@@ -479,11 +485,55 @@ fn variant(is_ru: bool, auto: bool) -> usize {
     }
 }
 
-static TRAY_HWND: OnceLock<usize> = OnceLock::new();
+/// The window whose icon is live right now. A plain atomic instead of a
+/// `OnceLock` because the watchdog can replace a wedged window with a fresh one
+/// (see `start_watchdog`).
+static TRAY_HWND: AtomicUsize = AtomicUsize::new(0);
 static LAST_VARIANT: AtomicU8 = AtomicU8::new(255);
+/// Number of messages the tray window procedure has handled. The watchdog and
+/// `traystall` use it as a heartbeat: when it stops growing the loop is wedged.
+static LOOP_BEAT: AtomicU64 = AtomicU64::new(0);
+
+pub fn loop_beat() -> u64 {
+    LOOP_BEAT.load(Ordering::Relaxed)
+}
 /// Set by `detach`: the keep-alive thread checks it and stops poking a window
 /// that no longer exists.
 static TRAY_STOPPED: AtomicBool = AtomicBool::new(false);
+/// What the tray thread and the menu thread were doing when the beat stopped.
+/// Recorded so the watchdog log names the blocked step instead of guessing.
+static TRAY_STAGE: AtomicU8 = AtomicU8::new(0);
+static MENU_STAGE: AtomicU8 = AtomicU8::new(0);
+const STAGE_IDLE: u8 = 0;
+const STAGE_TRAY_CLICK: u8 = 1;
+const STAGE_COMMAND: u8 = 2;
+const STAGE_RELOAD: u8 = 3;
+const STAGE_MENU_MODAL: u8 = 4;
+
+fn stage_name(stage: u8) -> &'static str {
+    match stage {
+        STAGE_IDLE => "ожидание сообщений",
+        STAGE_TRAY_CLICK => "клик по значку",
+        STAGE_COMMAND => "команда меню",
+        STAGE_RELOAD => "перечитывание config.json",
+        STAGE_MENU_MODAL => "модальное TrackPopupMenu",
+        _ => "неизвестно",
+    }
+}
+/// How long the menu thread has been inside `TrackPopupMenu`, in ticks. Used by
+/// the watchdog to tell "the user is reading the menu" from "the modal loop
+/// never returns".
+static MENU_SINCE: AtomicU64 = AtomicU64::new(0);
+/// True while a popup menu is being tracked. `TrackPopupMenu` with
+/// `TPM_RETURNCMD` is a modal loop, so only one menu may exist at a time and a
+/// second right click must not start another one.
+static MENU_BUSY: AtomicBool = AtomicBool::new(false);
+/// True once the `ZyaTray` window class is registered in this process.
+static CLASS_REGISTERED: AtomicBool = AtomicBool::new(false);
+/// The watchdog only rebuilds the tray a few times: an endless rebuild would
+/// hide a bug that keeps reappearing and quietly leak a thread each time.
+static RECOVERIES: AtomicU8 = AtomicU8::new(0);
+const MAX_RECOVERIES: u8 = 3;
 
 /// The "tuck the menu a little above the icon" margin. `GetCursorPos` reports
 /// physical screen pixels while the 4 px margin is a logical one, so at 150%
@@ -542,16 +592,17 @@ pub fn refresh(is_ru: bool, auto: bool) {
     if TRAY_STOPPED.load(Ordering::Relaxed) {
         return;
     }
-    let Some(&hwnd) = TRAY_HWND.get() else {
+    let raw = TRAY_HWND.load(Ordering::Relaxed);
+    if raw == 0 {
         return;
-    };
+    }
     let v = variant(is_ru, auto) as u8;
     if LAST_VARIANT.load(Ordering::Relaxed) == v {
         return;
     }
     LAST_VARIANT.store(v, Ordering::Relaxed);
     unsafe {
-        let hwnd = HWND(hwnd as *mut std::ffi::c_void);
+        let hwnd = HWND(raw as *mut std::ffi::c_void);
         // If the shell dropped our icon (it does after a taskbar restart), the
         // MODIFY call fails; re-ADD it instead of leaving the app icon-less.
         if !notify(hwnd, is_ru, auto, false) {
@@ -563,6 +614,15 @@ pub fn refresh(is_ru: bool, auto: bool) {
 /// The variant currently shown in the notification area, for tests and probes.
 pub fn current_variant() -> u8 {
     LAST_VARIANT.load(Ordering::Relaxed)
+}
+
+/// Diagnostic: post a right click to the tray window from another thread, the
+/// way the shell does. Used by `traystall` to find out whether the tray message
+/// loop is still dispatching.
+pub fn poke_right_click(hwnd: HWND) {
+    unsafe {
+        PostMessageW(Some(hwnd), WM_TRAYICON, WPARAM(0), LPARAM(0x0205)).ok();
+    }
 }
 
 /// Print which icon the tray is showing right now. Used by the `trayprobe`
@@ -598,19 +658,192 @@ pub fn keep_alive() {
             if TRAY_STOPPED.load(Ordering::Relaxed) {
                 return;
             }
-            let Some(&hwnd) = TRAY_HWND.get() else {
+            let raw = TRAY_HWND.load(Ordering::Relaxed);
+            if raw == 0 {
                 return;
-            };
+            }
             let is_ru = crate::win::current_layout_is_russian();
             let auto = crate::win::auto_enabled();
             unsafe {
-                let h = HWND(hwnd as *mut std::ffi::c_void);
+                let h = HWND(raw as *mut std::ffi::c_void);
                 if !notify(h, is_ru, auto, false) {
                     notify(h, is_ru, auto, true);
                 }
             }
         }
     });
+}
+
+/// How long the tray loop may go without a single message before the watchdog
+/// acts. A healthy loop ticks many times a second (focus guard reloads, icon
+/// refreshes, the shell's own messages).
+const TRAY_STALL_SECONDS: u64 = 5;
+/// A popup menu left open this long is not being read: release it.
+const MENU_TIMEOUT_SECONDS: u64 = 60;
+
+/// Watchdog for the tray message loop.
+///
+/// The low-level keyboard hook is installed on the thread that owns the tray
+/// window, and Windows only invokes a low-level hook while that thread pumps
+/// messages. Anything that never returns inside the window procedure - a modal
+/// `TrackPopupMenu`, a stalled subprocess, a mutex held by a side thread -
+/// silently kills the hook and the icon together: the app is still running, uses
+/// no CPU, and answers nothing. The watchdog notices the silence and repairs it:
+/// first it closes any popup menu still held open, then, if the loop is still
+/// dead, it takes the keyboard hook off the wedged thread, builds a fresh tray
+/// window and re-hooks on the watchdog thread.
+pub fn start_watchdog() {
+    std::thread::spawn(|| unsafe {
+        let tick = std::time::Duration::from_millis(500);
+        let mut last_beat = LOOP_BEAT.load(Ordering::Relaxed);
+        let mut silent_ticks: u64 = 0;
+        loop {
+            std::thread::sleep(tick);
+            if TRAY_STOPPED.load(Ordering::Relaxed) {
+                return;
+            }
+            // A menu that has been open this long is not being read: the modal
+            // loop is stuck. Release it by closing the popup window.
+            if MENU_BUSY.load(Ordering::Relaxed) {
+                let age = now_seconds().saturating_sub(MENU_SINCE.load(Ordering::Relaxed));
+                if age >= MENU_TIMEOUT_SECONDS {
+                    crate::startup_log(&format!(
+                        "zя: меню значка открыт {age} с без ответа, закрываю"
+                    ));
+                    close_lingering_menus();
+                }
+            }
+
+            let beat = LOOP_BEAT.load(Ordering::Relaxed);
+            if beat != last_beat {
+                last_beat = beat;
+                silent_ticks = 0;
+                continue;
+            }
+            silent_ticks += 1;
+            if silent_ticks < TRAY_STALL_SECONDS * 2 {
+                continue;
+            }
+            let seconds = silent_ticks / 2;
+            let menu_age = if MENU_BUSY.load(Ordering::Relaxed) {
+                now_seconds().saturating_sub(MENU_SINCE.load(Ordering::Relaxed))
+            } else {
+                0
+            };
+            crate::startup_log(&format!(
+                "zя: значок в трее перестал отвечать ({seconds} с без сообщений: \
+                 поток значка — {}, поток меню — {}, меню открыто {menu_age} с), восстанавливаю",
+                stage_name(TRAY_STAGE.load(Ordering::Relaxed)),
+                stage_name(MENU_STAGE.load(Ordering::Relaxed))
+            ));
+            // Objects held by the process, so a leak is visible in the log even
+            // if the recovery does not manage to unstick the thread.
+            let user = GetGuiResources(GetCurrentProcess(), GR_USEROBJECTS);
+            let gdi = GetGuiResources(GetCurrentProcess(), GR_GDIOBJECTS);
+            crate::startup_log(&format!("zя: objects user={user} gdi={gdi}"));
+            // 1. A popup menu left open keeps the modal loop spinning. Close it.
+            close_lingering_menus();
+            std::thread::sleep(std::time::Duration::from_secs(2));
+            if LOOP_BEAT.load(Ordering::Relaxed) != last_beat {
+                crate::startup_log("zя: трей ожил после закрытия зависшего меню");
+                last_beat = LOOP_BEAT.load(Ordering::Relaxed);
+                silent_ticks = 0;
+                continue;
+            }
+            // 2. The thread is wedged for good. Take the keyboard hook off it and
+            //    rebuild the tray here, where messages are still pumped. A few
+            //    attempts only: an endless rebuild would hide a bug that keeps
+            //    coming back and leak a thread each time.
+            let attempts = RECOVERIES.fetch_add(1, Ordering::Relaxed) + 1;
+            if attempts > MAX_RECOVERIES {
+                crate::startup_log("zя: поток значка заблокирован — повторное восстановление пропущено");
+                return;
+            }
+            crate::startup_log(&format!(
+                "zя: поток значка заблокирован — восстановление {attempts}/{MAX_RECOVERIES}"
+            ));
+            crate::win::remove_hook();
+            rebuild_tray(attempts);
+            last_beat = LOOP_BEAT.load(Ordering::Relaxed);
+            silent_ticks = 0;
+        }
+    });
+}
+
+/// Post `WM_CLOSE` to every popup menu window owned by this process. A menu that
+/// never returns from `TrackPopupMenu` is released this way.
+unsafe fn close_lingering_menus() {
+    let class = wide("#32768");
+    let my_pid = std::process::id();
+    let mut after: Option<HWND> = None;
+    loop {
+        let Ok(window) = FindWindowExW(None, after, PCWSTR(class.as_ptr()), PCWSTR::null()) else {
+            break;
+        };
+        if window.0.is_null() {
+            break;
+        }
+        let mut pid = 0u32;
+        GetWindowThreadProcessId(window, Some(&mut pid));
+        if pid == my_pid {
+            let _ = PostMessageW(Some(window), WM_CLOSE, WPARAM(0), LPARAM(0));
+            if crate::win::verbose() {
+                println!("watchdog: меню {window:?} закрыто");
+            }
+        }
+        after = Some(window);
+    }
+}
+
+/// Build a working tray after the original thread has wedged. The new window
+/// and the new keyboard hook live on a fresh thread that pumps messages, so the
+/// keyboard keeps working even though the old thread never returns. The watchdog
+/// stays alive and can do this again, up to `MAX_RECOVERIES` times.
+unsafe fn rebuild_tray(attempts: u8) {
+    let old = TRAY_HWND.load(Ordering::Relaxed);
+    if old != 0 {
+        let old_window = HWND(old as *mut std::ffi::c_void);
+        let nid = NOTIFYICONDATAW {
+            cbSize: std::mem::size_of::<NOTIFYICONDATAW>() as u32,
+            hWnd: old_window,
+            uID: 1,
+            ..Default::default()
+        };
+        let _ = Shell_NotifyIconW(NIM_DELETE, &nid);
+        TRAY_HWND.store(0, Ordering::Relaxed);
+    }
+    std::thread::spawn(move || unsafe {
+        match attach() {
+            Ok(hwnd) => {
+                crate::startup_log(&format!(
+                    "zя: значок восстановлен (попытка {attempts}), поток меню — {}",
+                    stage_name(TRAY_STAGE.load(Ordering::Relaxed))
+                ));
+                if let Err(e) = crate::win::install_hook() {
+                    eprintln!("zя: не удалось восстановить хук: {e}");
+                }
+                // From now on this thread is the tray thread: it pumps the messages
+                // the icon and the keyboard hook need.
+                crate::win::run_message_loop();
+            }
+            Err(e) => eprintln!("zя: не удалось восстановить значок: {e}"),
+        }
+    });
+}
+
+/// Diagnostic helpers for `traymodal`: run the modal menu loop on the current
+/// thread (the way the old code did) and close any popup this process owns.
+pub fn show_menu_blocking(hwnd: HWND) {
+    unsafe { track_menu(hwnd) }
+}
+
+pub fn close_menus() {
+    unsafe { close_lingering_menus() }
+}
+
+/// True while a popup menu is being tracked. Used by diagnostics.
+pub fn menu_busy() -> bool {
+    MENU_BUSY.load(Ordering::Relaxed)
 }
 
 /// Diagnostic: open the tray menu without a click so its geometry can be
@@ -646,12 +879,41 @@ pub fn menu_probe() {
 }
 
 unsafe fn show_menu(hwnd: HWND) {
+    if crate::win::verbose() {
+        println!("menu: right click received, beat {}", LOOP_BEAT.load(Ordering::Relaxed));
+    }
+    // L-42: `TrackPopupMenu` with `TPM_RETURNCMD` does not return until the menu is
+    // closed: it runs a modal loop on the thread that calls it. The tray window
+    // procedure lives on the same thread as the low-level keyboard hook, so while
+    // that loop is running no tray message is dispatched and no hook callback is
+    // invoked. A menu that never closes therefore freezes the whole resident app:
+    // the icon stops answering, `WM_CLOSE` is never handled and typing is no
+    // longer corrected. Tracking the menu on its own thread keeps the tray loop
+    // pumping no matter what the menu does.
+    if MENU_BUSY.swap(true, Ordering::SeqCst) {
+        if crate::win::verbose() {
+            println!("menu: a menu is already open, this right click is ignored");
+        }
+        return;
+    }
+    // `HWND` is not `Send`, so the handle travels as a raw pointer.
+    let raw = hwnd.0 as usize;
+    std::thread::spawn(move || unsafe {
+        track_menu(HWND(raw as *mut std::ffi::c_void));
+        MENU_BUSY.store(false, Ordering::SeqCst);
+    });
+}
+
+unsafe fn track_menu(hwnd: HWND) {
     // Without a foreground window the menu is drawn but its commands never
     // reach the window procedure - the classic tray-icon trap. On Windows 10/11
     // the same trap shows up as a menu that pops open and closes immediately.
-    let _ = SetForegroundWindow(hwnd);
+    let fg = SetForegroundWindow(hwnd);
     let auto = crate::win::auto_enabled();
     let autostart = crate::autostart::enabled();
+    if crate::win::verbose() {
+        println!("menu: SetForegroundWindow {fg:?}, auto {auto}, autostart {autostart}");
+    }
     let mut pt = POINT { x: 0, y: 0 };
     if GetCursorPos(&mut pt).is_err() {
         return;
@@ -690,9 +952,16 @@ unsafe fn show_menu(hwnd: HWND) {
     // cursor and lift it by the DPI-scaled margin so it opens above the bar.
     let dpi = GetDpiForWindow(hwnd).max(96) as u32;
     let margin = menu_margin(dpi);
+    // Flush the foreground request: a posted WM_NULL makes the anchor window
+    // "active" for the modal loop, without it the menu used to appear and close
+    // in the same instant.
+    let _ = PostMessageW(Some(hwnd), WM_NULL, WPARAM(0), LPARAM(0));
     // TPM_RETURNCMD: TrackPopupMenu returns the picked command on this thread
     // instead of posting WM_COMMAND to a hidden window. That is the reliable
     // way to keep the menu from closing before the command is handled.
+    let started = std::time::Instant::now();
+    MENU_SINCE.store(now_seconds(), Ordering::Relaxed);
+    MENU_STAGE.store(STAGE_MENU_MODAL, Ordering::Relaxed);
     let cmd = TrackPopupMenu(
         menu,
         TPM_LEFTALIGN | TPM_RIGHTBUTTON | TPM_RETURNCMD,
@@ -702,11 +971,24 @@ unsafe fn show_menu(hwnd: HWND) {
         hwnd,
         None,
     );
+    MENU_STAGE.store(STAGE_IDLE, Ordering::Relaxed);
+    MENU_SINCE.store(0, Ordering::Relaxed);
+    if crate::win::verbose() {
+        println!(
+            "menu: TrackPopupMenu returned {cmd:?} after {} ms",
+            started.elapsed().as_millis()
+        );
+    }
     let _ = DestroyMenu(menu);
-    // Release the foreground grab so the next click on the icon is delivered.
-    let _ = PostMessageW(Some(hwnd), WM_NULL, WPARAM(0), LPARAM(0));
 
     handle_command(cmd.0 as usize);
+}
+
+fn now_seconds() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_secs()
 }
 
 /// The single place where a menu command is acted on. `TrackPopupMenu` is called
@@ -753,15 +1035,19 @@ unsafe fn handle_command(cmd: usize) {
 }
 
 unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM) -> LRESULT {
+    LOOP_BEAT.fetch_add(1, Ordering::Relaxed);
     match msg {
         WM_COMMAND => {
+            TRAY_STAGE.store(STAGE_COMMAND, Ordering::Relaxed);
             // With TPM_RETURNCMD the command comes back from TrackPopupMenu
             // instead of arriving here; the low 16 bits still identify the item
             // when a shell does post WM_COMMAND. Same handler as the menu path.
             handle_command(wparam.0 & 0xFFFF);
+            TRAY_STAGE.store(STAGE_IDLE, Ordering::Relaxed);
             LRESULT(0)
         }
         WM_TRAYICON => {
+            TRAY_STAGE.store(STAGE_TRAY_CLICK, Ordering::Relaxed);
             // Windows 10/11 deliver the real mouse messages in lparam:
             // WM_LBUTTONUP = 0x0202, WM_RBUTTONUP = 0x0205. The legacy values
             // 1..4 (WM_LBUTTONDOWN..WM_RBUTTONUP) still appear in some shells.
@@ -773,9 +1059,11 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: 
             } else if matches!(click, 0x0202 | 2) {
                 crate::win::toggle_auto();
             }
+            TRAY_STAGE.store(STAGE_IDLE, Ordering::Relaxed);
             LRESULT(0)
         }
         WM_CLOSE => {
+            TRAY_STAGE.store(STAGE_COMMAND, Ordering::Relaxed);
             // Graceful shutdown asked for by `zя stop` / the installer: drop the
             // icon, unhook, then leave.
             quit_now();
@@ -785,10 +1073,12 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: 
         // L-10: a CLI command in another process (`z.exe dict add`, `exclude add`)
         // rewrote config.json. The resident copy re-reads it and refreshes the icon.
         WM_RELOAD_CONFIG => {
+            TRAY_STAGE.store(STAGE_RELOAD, Ordering::Relaxed);
             crate::win::reload_config_from_disk();
             let is_ru = crate::win::current_layout_is_russian();
             let auto = crate::win::auto_enabled();
             notify(hwnd, is_ru, auto, false);
+            TRAY_STAGE.store(STAGE_IDLE, Ordering::Relaxed);
             LRESULT(0)
         }
         _ => unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) },
@@ -804,8 +1094,14 @@ pub fn attach() -> anyhow::Result<HWND> {
             ..Default::default()
         };
         if RegisterClassW(&class) == 0 {
-            return Err(anyhow::anyhow!("RegisterClassW failed"));
+            // Registering the same class name twice returns 0. That is normal
+            // when the watchdog rebuilds the tray after a wedged loop: the class
+            // is already in this process, so the window can still be created.
+            if !CLASS_REGISTERED.load(Ordering::Relaxed) {
+                return Err(anyhow::anyhow!("RegisterClassW failed"));
+            }
         }
+        CLASS_REGISTERED.store(true, Ordering::Relaxed);
         let title = wide("zя");
         let hwnd = CreateWindowExW(
             WINDOW_EX_STYLE(0),
@@ -822,7 +1118,11 @@ pub fn attach() -> anyhow::Result<HWND> {
             None,
         )?;
         let _ = ShowWindow(hwnd, SW_HIDE);
-        TRAY_HWND.set(hwnd.0 as usize).ok();
+        TRAY_HWND.store(hwnd.0 as usize, Ordering::Relaxed);
+        // A one-second timer is the heartbeat the watchdog reads: a healthy loop
+        // receives WM_TIMER whether or not the shell or any other code posts
+        // anything to this window. If the beat stops, the thread is wedged.
+        let _ = SetTimer(Some(hwnd), 1, 1000, None);
 
         // At logon the shell may not be ready yet, and the very first NIM_ADD
         // then fails for good: no icon, so no menu. A fresh install usually
@@ -863,8 +1163,9 @@ pub fn quit_now() {
     // hook installed; dropping the hook before the process exits makes sure no
     // keystroke is filtered while Windows tears the process down.
     crate::settings_ui::release_capture_hook();
-    if let Some(&hwnd) = TRAY_HWND.get() {
-        detach(HWND(hwnd as *mut std::ffi::c_void));
+    let raw = TRAY_HWND.load(Ordering::Relaxed);
+    if raw != 0 {
+        detach(HWND(raw as *mut std::ffi::c_void));
     }
     crate::win::remove_hook();
     std::process::exit(0);
@@ -875,6 +1176,7 @@ pub fn detach(hwnd: HWND) {
         // Stop the keep-alive thread first: it would otherwise keep calling
         // Shell_NotifyIconW with a handle this window no longer has.
         TRAY_STOPPED.store(true, Ordering::Relaxed);
+        let _ = KillTimer(Some(hwnd), 1);
         let nid = NOTIFYICONDATAW {
             cbSize: std::mem::size_of::<NOTIFYICONDATAW>() as u32,
             hWnd: hwnd,
@@ -1296,6 +1598,40 @@ mod tests {
         assert_eq!(menu_margin(120), 5); // 125 %
         assert_eq!(menu_margin(144), 6); // 150 %
         assert_eq!(menu_margin(192), 8); // 200 %
+    }
+
+    /// L-42: the watchdog decides "the tray thread is dead" from the absence of
+    /// messages. That verdict is only trustworthy if a healthy window really does
+    /// produce a message every second on its own - the `SetTimer` heartbeat.
+    #[test]
+    fn the_tray_window_beats_without_any_click() {
+        unsafe {
+            let Ok(hwnd) = attach() else {
+                return;
+            };
+            let before = LOOP_BEAT.load(Ordering::Relaxed);
+            let mut msg = MSG::default();
+            for _ in 0..40 {
+                if PeekMessageW(&mut msg, Some(hwnd), 0, 0, PM_REMOVE).as_bool() {
+                    let _ = DispatchMessageW(&msg);
+                }
+                std::thread::sleep(std::time::Duration::from_millis(100));
+            }
+            assert!(
+                LOOP_BEAT.load(Ordering::Relaxed) > before,
+                "the tray window produced no heartbeat in 4 s"
+            );
+            detach(hwnd);
+            // A test must not leave the tray marked as stopped for the others.
+            TRAY_STOPPED.store(false, Ordering::Relaxed);
+        }
+    }
+
+    #[test]
+    fn stage_names_cover_every_stage_the_loop_can_report() {
+        for stage in 0..=4 {
+            assert!(!stage_name(stage).is_empty());
+        }
     }
 
     /// P-01: building an icon used to leak 120 HFONTs and up to 11 64 KB DIBs,
