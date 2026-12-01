@@ -1157,6 +1157,7 @@ fn main() -> anyhow::Result<()> {
             let hwnd = match tray::attach() {
                 Ok(h) => {
                     startup_log("zя: значок в трее создан");
+                    tray::start_menu_thread();
                     tray::keep_alive();
                     tray::start_watchdog();
                     Some(h)
@@ -1389,26 +1390,50 @@ fn main() -> anyhow::Result<()> {
             }
         }
         "menuside" => {
-            // The real shape of the fix: the tray thread runs the message loop,
-            // the modal menu runs on its own thread. Watch both with gdb.
+            // End-to-end check of the L-42 design: the tray thread pumps messages
+            // while the menu thread sits in the modal loop.
             startup_log("zя: menuside");
             let h = tray::attach()?;
             win::install_hook()?;
             win::start_focus_guard();
+            tray::start_menu_thread();
             tray::start_watchdog();
             let raw = h.0 as usize;
             std::thread::spawn(move || {
                 let window = windows::Win32::Foundation::HWND(raw as *mut std::ffi::c_void);
-                unsafe {
-                    let _ = windows::Win32::UI::WindowsAndMessaging::ShowWindow(
-                        window,
-                        windows::Win32::UI::WindowsAndMessaging::SW_SHOW,
-                    );
-                }
                 std::thread::sleep(std::time::Duration::from_secs(2));
+                println!("side: первый правый клик");
+                tray::poke_right_click(window);
+                std::thread::sleep(std::time::Duration::from_secs(3));
+                println!("side: второй правый клик (меню ещё открыто)");
                 tray::poke_right_click(window);
             });
-            win::run_message_loop();
+            unsafe {
+                let mut msg = windows::Win32::UI::WindowsAndMessaging::MSG::default();
+                for i in 0..12 {
+                    std::thread::sleep(std::time::Duration::from_millis(1000));
+                    println!(
+                        "side tick {i}: beat {} busy={} hook={}",
+                        tray::loop_beat(),
+                        tray::menu_busy(),
+                        win::hook_installed()
+                    );
+                    while windows::Win32::UI::WindowsAndMessaging::PeekMessageW(
+                        &mut msg,
+                        None,
+                        0,
+                        0,
+                        windows::Win32::UI::WindowsAndMessaging::PM_REMOVE,
+                    )
+                    .as_bool()
+                    {
+                        let _ = windows::Win32::UI::WindowsAndMessaging::DispatchMessageW(&msg);
+                    }
+                }
+            }
+            tray::close_menus();
+            std::thread::sleep(std::time::Duration::from_secs(1));
+            tray::detach(h);
         }
         "menuthread" => {
             // Prove the design: the modal menu runs on its own thread while the
@@ -1452,6 +1477,7 @@ fn main() -> anyhow::Result<()> {
             let h = tray::attach()?;
             win::install_hook()?;
             win::start_focus_guard();
+            tray::start_menu_thread();
             tray::start_watchdog();
             let raw = h.0 as usize;
             std::thread::spawn(move || {

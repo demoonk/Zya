@@ -30,10 +30,11 @@ use windows::Win32::UI::Shell::{
 use windows::Win32::UI::WindowsAndMessaging::{
     AppendMenuW, CreateIconFromResourceEx, CreatePopupMenu, CreateWindowExW, DefWindowProcW,
     DestroyIcon, DestroyMenu, DestroyWindow, FindWindowExW, GetCursorPos, GetWindowThreadProcessId,
-    KillTimer, PostMessageW, RegisterClassW, SetForegroundWindow, SetTimer, ShowWindow,
-    TrackPopupMenu, DispatchMessageW, HICON, IMAGE_FLAGS, MF_CHECKED, MF_STRING, MSG, PeekMessageW,
-    PM_REMOVE, SW_HIDE, TPM_LEFTALIGN, TPM_RETURNCMD, TPM_RIGHTBUTTON, WINDOW_EX_STYLE, WM_CLOSE,
-    WM_COMMAND, WM_DESTROY, WM_NULL, WM_APP, WNDCLASSW, WS_OVERLAPPEDWINDOW,
+    GetMessageW, KillTimer, PostMessageW, RegisterClassW, SetForegroundWindow, SetTimer,
+    ShowWindow, TrackPopupMenu, DispatchMessageW, HICON, IMAGE_FLAGS, MF_CHECKED, MF_STRING, MSG,
+    PeekMessageW, PM_REMOVE, SW_HIDE, TPM_LEFTALIGN, TPM_RETURNCMD, TPM_RIGHTBUTTON,
+    TranslateMessage, WINDOW_EX_STYLE, WM_CLOSE, WM_COMMAND, WM_DESTROY, WM_NULL, WM_APP,
+    WNDCLASSW, WS_OVERLAPPEDWINDOW,
 };
 
 // `GetDpiForWindow` lives in `Win32::UI::HiDpi`, which this crate's Cargo.toml
@@ -681,6 +682,16 @@ const TRAY_STALL_SECONDS: u64 = 5;
 /// A popup menu left open this long is not being read: release it.
 const MENU_TIMEOUT_SECONDS: u64 = 60;
 
+/// The window the popup menu is anchored to (L-42).
+///
+/// `TrackPopupMenu` is only reliable when the anchor window belongs to the
+/// thread that calls it. Measured in `menucmp`: the same menu tracked from the
+/// tray thread returns after 8560 ms (a real modal loop), tracked from a side
+/// thread with the tray window as the anchor it returns FALSE after 2 ms and the
+/// menu never appears at all. So the menu has its own thread and its own window.
+static MENU_HWND: AtomicUsize = AtomicUsize::new(0);
+const WM_OPEN_MENU: u32 = WM_APP + 2;
+
 /// Watchdog for the tray message loop.
 ///
 /// The low-level keyboard hook is installed on the thread that owns the tray
@@ -710,7 +721,12 @@ pub fn start_watchdog() {
                     crate::startup_log(&format!(
                         "zя: меню значка открыт {age} с без ответа, закрываю"
                     ));
-                    close_lingering_menus();
+                    if !release_stuck_menu() {
+                        // No popup window exists: the click never reached the menu
+                        // thread. Without this the guard would stay set forever and
+                        // every later right click would be silently dropped.
+                        crate::startup_log("zя: окна меню нет — снимаю защиту от повтора");
+                    }
                 }
             }
 
@@ -772,9 +788,10 @@ pub fn start_watchdog() {
 
 /// Post `WM_CLOSE` to every popup menu window owned by this process. A menu that
 /// never returns from `TrackPopupMenu` is released this way.
-unsafe fn close_lingering_menus() {
+unsafe fn close_lingering_menus() -> usize {
     let class = wide("#32768");
     let my_pid = std::process::id();
+    let mut closed = 0usize;
     let mut after: Option<HWND> = None;
     loop {
         let Ok(window) = FindWindowExW(None, after, PCWSTR(class.as_ptr()), PCWSTR::null()) else {
@@ -787,12 +804,25 @@ unsafe fn close_lingering_menus() {
         GetWindowThreadProcessId(window, Some(&mut pid));
         if pid == my_pid {
             let _ = PostMessageW(Some(window), WM_CLOSE, WPARAM(0), LPARAM(0));
+            closed += 1;
             if crate::win::verbose() {
                 println!("watchdog: меню {window:?} закрыто");
             }
         }
         after = Some(window);
     }
+    closed
+}
+
+/// Release a stuck menu. `true` when a popup window was closed; `false` when no
+/// popup exists at all - then the guard is cleared so the next click can work.
+unsafe fn release_stuck_menu() -> bool {
+    if close_lingering_menus() > 0 {
+        return true;
+    }
+    MENU_BUSY.store(false, Ordering::SeqCst);
+    MENU_SINCE.store(0, Ordering::Relaxed);
+    false
 }
 
 /// Build a working tray after the original thread has wedged. The new window
@@ -834,11 +864,12 @@ unsafe fn rebuild_tray(attempts: u8) {
 /// Diagnostic helpers for `traymodal`: run the modal menu loop on the current
 /// thread (the way the old code did) and close any popup this process owns.
 pub fn show_menu_blocking(hwnd: HWND) {
-    unsafe { track_menu(hwnd) }
+    let cmd = unsafe { track_menu(hwnd) };
+    unsafe { handle_command(cmd) };
 }
 
 pub fn close_menus() {
-    unsafe { close_lingering_menus() }
+    let _ = unsafe { close_lingering_menus() };
 }
 
 /// True while a popup menu is being tracked. Used by diagnostics.
@@ -888,23 +919,100 @@ unsafe fn show_menu(hwnd: HWND) {
     // that loop is running no tray message is dispatched and no hook callback is
     // invoked. A menu that never closes therefore freezes the whole resident app:
     // the icon stops answering, `WM_CLOSE` is never handled and typing is no
-    // longer corrected. Tracking the menu on its own thread keeps the tray loop
-    // pumping no matter what the menu does.
+    // longer corrected.
+    //
+    // The menu is tracked on its own thread - but `TrackPopupMenu` needs an anchor
+    // window owned by *that* thread (measured: from a foreign thread it returns
+    // FALSE in 2 ms and nothing is drawn). So the menu thread owns a private
+    // hidden window of its own and the click is posted to it.
     if MENU_BUSY.swap(true, Ordering::SeqCst) {
         if crate::win::verbose() {
             println!("menu: a menu is already open, this right click is ignored");
         }
         return;
     }
-    // `HWND` is not `Send`, so the handle travels as a raw pointer.
-    let raw = hwnd.0 as usize;
-    std::thread::spawn(move || unsafe {
-        track_menu(HWND(raw as *mut std::ffi::c_void));
+    let anchor = MENU_HWND.load(Ordering::Relaxed);
+    if anchor == 0 {
+        // The menu thread is not up yet (first click after a rebuild race). Fall
+        // back to tracking on this thread rather than silently doing nothing.
         MENU_BUSY.store(false, Ordering::SeqCst);
+        handle_command(track_menu(hwnd));
+        return;
+    }
+    MENU_SINCE.store(now_seconds(), Ordering::Relaxed);
+    if PostMessageW(
+        Some(HWND(anchor as *mut std::ffi::c_void)),
+        WM_OPEN_MENU,
+        WPARAM(0),
+        LPARAM(0),
+    )
+    .is_err()
+    {
+        MENU_BUSY.store(false, Ordering::SeqCst);
+        crate::startup_log("zя: меню не открылось: окно меню недоступно");
+    }
+}
+
+/// The thread that owns the popup menu. It exists for one reason: a modal
+/// `TrackPopupMenu` must run somewhere other than the tray/hook thread, and it
+/// must be anchored to a window this thread created.
+pub fn start_menu_thread() {
+    std::thread::spawn(|| unsafe {
+        let name = wide("ZyaMenuAnchor");
+        let class = WNDCLASSW {
+            lpfnWndProc: Some(menu_wndproc),
+            lpszClassName: PCWSTR(name.as_ptr()),
+            ..Default::default()
+        };
+        if RegisterClassW(&class) == 0 {
+            crate::startup_log("zя: не удалось создать поток меню");
+            return;
+        }
+        let title = wide("zя меню");
+        let Ok(hwnd) = CreateWindowExW(
+            WINDOW_EX_STYLE(0),
+            PCWSTR(name.as_ptr()),
+            PCWSTR(title.as_ptr()),
+            WS_OVERLAPPEDWINDOW,
+            0,
+            0,
+            1,
+            1,
+            None,
+            None,
+            None,
+            None,
+        ) else {
+            return;
+        };
+        let _ = ShowWindow(hwnd, SW_HIDE);
+        MENU_HWND.store(hwnd.0 as usize, Ordering::Relaxed);
+        let mut msg = MSG::default();
+        loop {
+            let r = GetMessageW(&mut msg, Some(hwnd), 0, 0);
+            if r.0 <= 0 {
+                break;
+            }
+            let _ = TranslateMessage(&msg);
+            let _ = DispatchMessageW(&msg);
+        }
     });
 }
 
-unsafe fn track_menu(hwnd: HWND) {
+unsafe extern "system" fn menu_wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM) -> LRESULT {
+    if msg == WM_OPEN_MENU {
+        MENU_STAGE.store(STAGE_MENU_MODAL, Ordering::Relaxed);
+        let cmd = track_menu(hwnd);
+        MENU_STAGE.store(STAGE_IDLE, Ordering::Relaxed);
+        MENU_SINCE.store(0, Ordering::Relaxed);
+        MENU_BUSY.store(false, Ordering::SeqCst);
+        handle_command(cmd);
+        return LRESULT(0);
+    }
+    unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) }
+}
+
+unsafe fn track_menu(hwnd: HWND) -> usize {
     // Without a foreground window the menu is drawn but its commands never
     // reach the window procedure - the classic tray-icon trap. On Windows 10/11
     // the same trap shows up as a menu that pops open and closes immediately.
@@ -916,13 +1024,13 @@ unsafe fn track_menu(hwnd: HWND) {
     }
     let mut pt = POINT { x: 0, y: 0 };
     if GetCursorPos(&mut pt).is_err() {
-        return;
+        return 0;
     }
     // CreatePopupMenu, not CreateMenu: the latter builds a window menu bar,
     // and TrackPopupMenu on it produced a 9-pixel-wide sliver with no text.
     let menu = match CreatePopupMenu() {
         Ok(m) => m,
-        Err(_) => return,
+        Err(_) => return 0,
     };
     // AppendMenuW, not InsertMenuW with MF_BYCOMMAND: with InsertMenuW the
     // second argument is the *existing command id* to insert before, and the
@@ -960,8 +1068,6 @@ unsafe fn track_menu(hwnd: HWND) {
     // instead of posting WM_COMMAND to a hidden window. That is the reliable
     // way to keep the menu from closing before the command is handled.
     let started = std::time::Instant::now();
-    MENU_SINCE.store(now_seconds(), Ordering::Relaxed);
-    MENU_STAGE.store(STAGE_MENU_MODAL, Ordering::Relaxed);
     let cmd = TrackPopupMenu(
         menu,
         TPM_LEFTALIGN | TPM_RIGHTBUTTON | TPM_RETURNCMD,
@@ -980,8 +1086,7 @@ unsafe fn track_menu(hwnd: HWND) {
         );
     }
     let _ = DestroyMenu(menu);
-
-    handle_command(cmd.0 as usize);
+    cmd.0 as usize
 }
 
 fn now_seconds() -> u64 {
@@ -1631,6 +1736,62 @@ mod tests {
     fn stage_names_cover_every_stage_the_loop_can_report() {
         for stage in 0..=4 {
             assert!(!stage_name(stage).is_empty());
+        }
+    }
+
+    /// L-42 regression: a right click must really put a popup menu on screen.
+    /// It only does that when `TrackPopupMenu` is called on the thread that
+    /// created the anchor window, so the menu thread owns its own window.
+    #[test]
+    fn a_stuck_guard_without_a_window_is_released() {
+        unsafe {
+            MENU_BUSY.store(true, Ordering::SeqCst);
+            MENU_SINCE.store(now_seconds() - 120, Ordering::Relaxed);
+            assert!(!release_stuck_menu(), "there is no popup to close");
+            assert!(!MENU_BUSY.load(Ordering::Relaxed), "the guard must be cleared");
+        }
+    }
+
+    #[test]
+    fn a_right_click_really_puts_a_menu_on_screen() {
+        unsafe {
+            let Ok(hwnd) = attach() else {
+                return;
+            };
+            start_menu_thread();
+            for _ in 0..20 {
+                if MENU_HWND.load(Ordering::Relaxed) != 0 {
+                    break;
+                }
+                std::thread::sleep(std::time::Duration::from_millis(50));
+            }
+            assert_ne!(MENU_HWND.load(Ordering::Relaxed), 0, "menu thread never started");
+            let class = wide("#32768");
+            let mut seen = false;
+            let mut msg = MSG::default();
+            // The click is only handled if this thread keeps pumping the tray
+            // window's queue - exactly like the resident app does.
+            for _ in 0..60 {
+                poke_right_click(hwnd);
+                while PeekMessageW(&mut msg, Some(hwnd), 0, 0, PM_REMOVE).as_bool() {
+                    let _ = DispatchMessageW(&msg);
+                }
+                if FindWindowExW(None, None, PCWSTR(class.as_ptr()), PCWSTR::null()).is_ok() {
+                    seen = true;
+                    break;
+                }
+                std::thread::sleep(std::time::Duration::from_millis(100));
+            }
+            close_lingering_menus();
+            for _ in 0..20 {
+                if !MENU_BUSY.load(Ordering::Relaxed) {
+                    break;
+                }
+                std::thread::sleep(std::time::Duration::from_millis(100));
+            }
+            assert!(seen, "the tray menu did not appear on screen");
+            detach(hwnd);
+            TRAY_STOPPED.store(false, Ordering::Relaxed);
         }
     }
 
