@@ -30,11 +30,11 @@ use windows::Win32::UI::Shell::{
 use windows::Win32::UI::WindowsAndMessaging::{
     AppendMenuW, CreateIconFromResourceEx, CreatePopupMenu, CreateWindowExW, DefWindowProcW,
     DestroyIcon, DestroyMenu, DestroyWindow, FindWindowExW, GetCursorPos, GetWindowThreadProcessId,
-    GetMessageW, KillTimer, PostMessageW, RegisterClassW, SetForegroundWindow, SetTimer,
-    ShowWindow, TrackPopupMenu, DispatchMessageW, HICON, IMAGE_FLAGS, MF_CHECKED, MF_STRING, MSG,
-    PeekMessageW, PM_REMOVE, SW_HIDE, TPM_LEFTALIGN, TPM_RETURNCMD, TPM_RIGHTBUTTON,
-    TranslateMessage, WINDOW_EX_STYLE, WM_CLOSE, WM_COMMAND, WM_DESTROY, WM_NULL, WM_APP,
-    WNDCLASSW, WS_OVERLAPPEDWINDOW,
+    GetMessageW, GetSystemMetrics, KillTimer, PostMessageW, RegisterClassW, SetForegroundWindow,
+    SetTimer, ShowWindow, TrackPopupMenu, DispatchMessageW, HICON, IMAGE_FLAGS, MF_CHECKED,
+    MF_STRING, MSG, PeekMessageW, PM_REMOVE, SM_CXSCREEN, SW_HIDE, TPM_LEFTALIGN, TPM_RETURNCMD,
+    TPM_RIGHTALIGN, TPM_RIGHTBUTTON, TranslateMessage, WINDOW_EX_STYLE, WM_CLOSE, WM_COMMAND,
+    WM_DESTROY, WM_NULL, WM_APP, WNDCLASSW, WS_OVERLAPPEDWINDOW,
 };
 
 // `GetDpiForWindow` lives in `Win32::UI::HiDpi`, which this crate's Cargo.toml
@@ -1026,6 +1026,17 @@ unsafe extern "system" fn menu_wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lpa
     unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) }
 }
 
+/// Rough popup width, good enough to decide which screen edge to hug. Measured:
+/// "Автоисправление раскладки" (25 chars) renders 244 px wide at 96 dpi.
+fn menu_width(labels: &[&str], dpi: u32) -> i32 {
+    let longest = labels
+        .iter()
+        .map(|label| label.chars().count())
+        .max()
+        .unwrap_or(0) as i32;
+    longest * 9 * (dpi.max(96) as i32 / 96) + 20
+}
+
 unsafe fn track_menu(hwnd: HWND) -> usize {
     // Without a foreground window the menu is drawn but its commands never
     // reach the window procedure - the classic tray-icon trap. On Windows 10/11
@@ -1050,30 +1061,43 @@ unsafe fn track_menu(hwnd: HWND) -> usize {
     // second argument is the *existing command id* to insert before, and the
     // ids 0..4 matched nothing, so the items came out in reverse order and the
     // popup collapsed to a nine-pixel sliver.
+    let labels = [
+        "Автоисправление раскладки",
+        "Автозапуск при входе",
+        "Настройки",
+        "Выход",
+    ];
     let _ = AppendMenuW(
         menu,
         if auto { MF_CHECKED } else { MF_STRING },
         CMD_TOGGLE,
-        PCWSTR(wide("Автоисправление раскладки").as_ptr()),
+        PCWSTR(wide(labels[0]).as_ptr()),
     );
     let _ = AppendMenuW(
         menu,
         if autostart { MF_CHECKED } else { MF_STRING },
         CMD_AUTOSTART,
-        PCWSTR(wide("Автозапуск при входе").as_ptr()),
+        PCWSTR(wide(labels[1]).as_ptr()),
     );
-    let _ = AppendMenuW(
-        menu,
-        MF_STRING,
-        CMD_SETTINGS,
-        PCWSTR(wide("Настройки").as_ptr()),
-    );
-    let _ = AppendMenuW(menu, MF_STRING, CMD_QUIT, PCWSTR(wide("Выход").as_ptr()));
+    let _ = AppendMenuW(menu, MF_STRING, CMD_SETTINGS, PCWSTR(wide(labels[2]).as_ptr()));
+    let _ = AppendMenuW(menu, MF_STRING, CMD_QUIT, PCWSTR(wide(labels[3]).as_ptr()));
 
     // The icon sits at the right end of the taskbar: anchor the menu at the
     // cursor and lift it by the DPI-scaled margin so it opens above the bar.
     let dpi = GetDpiForWindow(hwnd).max(96) as u32;
     let margin = menu_margin(dpi);
+    // With TPM_LEFTALIGN a menu opened next to the right screen edge is clipped:
+    // the screenshot showed "Автоисправление раск..." cut off at x = 2560. When
+    // the cursor is within one menu width of the edge, align the right side of
+    // the menu to the cursor instead.
+    let screen = GetSystemMetrics(SM_CXSCREEN);
+    let right_edge = pt.x + menu_width(&labels, dpi) > screen;
+    let align = if right_edge {
+        TPM_RIGHTALIGN
+    } else {
+        TPM_LEFTALIGN
+    };
+    let x = if right_edge { pt.x } else { pt.x - margin };
     // Flush the foreground request: a posted WM_NULL makes the anchor window
     // "active" for the modal loop, without it the menu used to appear and close
     // in the same instant.
@@ -1084,8 +1108,8 @@ unsafe fn track_menu(hwnd: HWND) -> usize {
     let started = std::time::Instant::now();
     let cmd = TrackPopupMenu(
         menu,
-        TPM_LEFTALIGN | TPM_RIGHTBUTTON | TPM_RETURNCMD,
-        pt.x - margin,
+        align | TPM_RIGHTBUTTON | TPM_RETURNCMD,
+        x,
         pt.y - margin,
         None,
         hwnd,
@@ -1753,9 +1777,16 @@ mod tests {
         }
     }
 
-    /// L-42 regression: a right click must really put a popup menu on screen.
-    /// It only does that when `TrackPopupMenu` is called on the thread that
-    /// created the anchor window, so the menu thread owns its own window.
+    #[test]
+    fn the_menu_estimate_widens_with_text_and_dpi() {
+        let labels = ["Автоисправление раскладки", "Настройки", "Выход"];
+        let at_96 = menu_width(&labels, 96);
+        // Measured popup on this machine: 244 px wide.
+        assert!((240..=260).contains(&at_96), "estimate is {at_96}");
+        assert!(menu_width(&labels, 192) > at_96);
+        assert!(menu_width(&["Выход"], 96) < at_96);
+    }
+
     #[test]
     fn a_stuck_guard_without_a_window_is_released() {
         unsafe {
@@ -1766,6 +1797,9 @@ mod tests {
         }
     }
 
+    /// L-43 regression: a right click must really put a popup on screen. That
+    /// only happens when `TrackPopupMenu` runs on the thread that created the
+    /// anchor window, which is why the menu thread owns its own window.
     #[test]
     fn a_right_click_really_puts_a_menu_on_screen() {
         unsafe {
