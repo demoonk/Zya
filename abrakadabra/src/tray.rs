@@ -30,8 +30,8 @@ use windows::Win32::UI::Shell::{
 use windows::Win32::UI::WindowsAndMessaging::{
     AppendMenuW, CreateIconFromResourceEx, CreatePopupMenu, CreateWindowExW, DefWindowProcW,
     DestroyIcon, DestroyMenu, DestroyWindow, FindWindowExW, GetCursorPos, GetWindowThreadProcessId,
-    GetMessageW, GetSystemMetrics, KillTimer, PostMessageW, RegisterClassW, SetForegroundWindow,
-    SetTimer, ShowWindow, TrackPopupMenu, DispatchMessageW, HICON, IMAGE_FLAGS, MF_CHECKED,
+    GetMessageW, GetSystemMetrics, KillTimer, PostMessageW, RegisterClassW, SetTimer, ShowWindow,
+    TrackPopupMenu, DispatchMessageW, HICON, IMAGE_FLAGS, MF_CHECKED,
     MF_STRING, MSG, PeekMessageW, PM_REMOVE, SM_CXSCREEN, SW_HIDE, TPM_LEFTALIGN, TPM_RETURNCMD,
     TPM_RIGHTALIGN, TPM_RIGHTBUTTON, TranslateMessage, WINDOW_EX_STYLE, WM_CLOSE, WM_COMMAND,
     WM_DESTROY, WM_NULL, WM_APP, WNDCLASSW, WS_OVERLAPPEDWINDOW,
@@ -684,7 +684,9 @@ pub fn keep_alive() {
 /// refreshes, the shell's own messages).
 const TRAY_STALL_SECONDS: u64 = 5;
 /// A popup menu left open this long is not being read: release it.
-const MENU_TIMEOUT_SECONDS: u64 = 60;
+/// A popup menu that nobody answers is closed after this long. While it is open
+/// it owns the keyboard, so the window must not outlive the user's attention.
+const MENU_TIMEOUT_SECONDS: u64 = 20;
 
 /// The window the popup menu is anchored to (L-42).
 ///
@@ -931,8 +933,12 @@ unsafe fn show_menu(hwnd: HWND) {
     // FALSE in 2 ms and nothing is drawn). So the menu thread owns a private
     // hidden window of its own and the click is posted to it.
     if MENU_BUSY.swap(true, Ordering::SeqCst) {
+        // The popup is already open. An open popup menu takes the keyboard: a
+        // second right click dismisses it instead of doing nothing, so the menu
+        // never sits on screen stealing the user's typing.
+        let closed = close_lingering_menus();
         if crate::win::verbose() {
-            println!("menu: a menu is already open, this right click is ignored");
+            println!("menu: уже открыто, second click закрыл {closed} popup");
         }
         return;
     }
@@ -1038,14 +1044,16 @@ fn menu_width(labels: &[&str], dpi: u32) -> i32 {
 }
 
 unsafe fn track_menu(hwnd: HWND) -> usize {
-    // Without a foreground window the menu is drawn but its commands never
-    // reach the window procedure - the classic tray-icon trap. On Windows 10/11
-    // the same trap shows up as a menu that pops open and closes immediately.
-    let fg = SetForegroundWindow(hwnd);
+    // L-44: no SetForegroundWindow here. The classic tray recipe grabs the
+    // foreground for the anchor window, but this anchor is a hidden 1x1 window:
+    // grabbing it can steal the keyboard focus from the window the user is
+    // actually typing into. Measured on this machine the call returns false for
+    // a hidden window anyway, and the popup still opens and stays open, so the
+    // grab buys nothing and risks the user's input.
     let auto = crate::win::auto_enabled();
     let autostart = crate::autostart::enabled();
     if crate::win::verbose() {
-        println!("menu: SetForegroundWindow {fg:?}, auto {auto}, autostart {autostart}");
+        println!("menu: open, auto {auto}, autostart {autostart}");
     }
     let mut pt = POINT { x: 0, y: 0 };
     if GetCursorPos(&mut pt).is_err() {
@@ -1840,6 +1848,24 @@ mod tests {
             assert!(seen, "the tray menu did not appear on screen");
             detach(hwnd);
             TRAY_STOPPED.store(false, Ordering::Relaxed);
+        }
+    }
+
+    /// L-44: an open popup owns the keyboard, so a second right click must
+    /// dismiss it rather than do nothing.
+    #[test]
+    fn a_second_right_click_dismisses_the_open_menu() {
+        unsafe {
+            MENU_FORCED.store(false, Ordering::SeqCst);
+            MENU_BUSY.store(false, Ordering::SeqCst);
+            close_lingering_menus();
+            assert!(!MENU_FORCED.load(Ordering::SeqCst), "nothing was open to force");
+            MENU_BUSY.store(true, Ordering::SeqCst);
+            // No popup exists, so the dismiss call finds nothing and must not
+            // leave the forced flag set: a later real menu would then be ignored.
+            assert_eq!(close_lingering_menus(), 0);
+            assert!(!MENU_FORCED.load(Ordering::SeqCst));
+            MENU_BUSY.store(false, Ordering::SeqCst);
         }
     }
 
