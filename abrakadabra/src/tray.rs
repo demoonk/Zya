@@ -501,6 +501,10 @@ pub fn loop_beat() -> u64 {
 /// Set by `detach`: the keep-alive thread checks it and stops poking a window
 /// that no longer exists.
 static TRAY_STOPPED: AtomicBool = AtomicBool::new(false);
+/// Set when the watchdog closes a popup on its own. A modal `TrackPopupMenu`
+/// can come back with a command id after such a forced close, and acting on it
+/// (for example `Выход`) would shut the app down without anyone asking.
+static MENU_FORCED: AtomicBool = AtomicBool::new(false);
 /// What the tray thread and the menu thread were doing when the beat stopped.
 /// Recorded so the watchdog log names the blocked step instead of guessing.
 static TRAY_STAGE: AtomicU8 = AtomicU8::new(0);
@@ -803,6 +807,7 @@ unsafe fn close_lingering_menus() -> usize {
         let mut pid = 0u32;
         GetWindowThreadProcessId(window, Some(&mut pid));
         if pid == my_pid {
+            MENU_FORCED.store(true, Ordering::SeqCst);
             let _ = PostMessageW(Some(window), WM_CLOSE, WPARAM(0), LPARAM(0));
             closed += 1;
             if crate::win::verbose() {
@@ -1006,6 +1011,15 @@ unsafe extern "system" fn menu_wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lpa
         MENU_STAGE.store(STAGE_IDLE, Ordering::Relaxed);
         MENU_SINCE.store(0, Ordering::Relaxed);
         MENU_BUSY.store(false, Ordering::SeqCst);
+        if MENU_FORCED.swap(false, Ordering::SeqCst) {
+            // The menu was released by the watchdog, not by a click. A forced
+            // close still hands back a command id (observed: 4 = "Выход"), so
+            // running it would quit the resident app on its own.
+            if crate::win::verbose() {
+                println!("menu: закрыт watchdog'ом, команда {cmd} пропущена");
+            }
+            return LRESULT(0);
+        }
         handle_command(cmd);
         return LRESULT(0);
     }
