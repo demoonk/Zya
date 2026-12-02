@@ -431,6 +431,20 @@ impl Engine {
         lang.score(&letters).unwrap_or(INVALID) >= floor
     }
 
+    /// L-45: does the `ю` at the end of this token close a real Russian ending,
+    /// or is it the `.` key that sits under it? The ending is judged by the
+    /// frequency list: the strongest word that ends this way must not be rarer
+    /// than `-11` in log probability. "таю", "оню", "олю" pass; "етю", "иню",
+    /// "каю" do not.
+    pub fn ending_is_letter(&self, word: &str) -> bool {
+        match word.chars().last() {
+            Some('ю') | Some('Ю') => {
+                self.model.ru.ending_lp(word).unwrap_or(f32::MIN) >= -11.0
+            }
+            _ => false,
+        }
+    }
+
     /// Is the head in front of a fully stripped `,`/`.`/`;` run a word the
     /// user really typed? Dictionary hits and inflections pass outright; a
     /// stem too rare for the top-50k list still passes when it ends like a
@@ -718,8 +732,9 @@ impl Engine {
     /// Since no layout change is involved here, an ending that a real Russian
     /// word can have is kept: "Колю" is a word, "Кол." is not what the user
     /// typed. A stem that is already a complete word only keeps the letter when
-    /// the ending it forms is one Russian really builds ("-лю", "-ью", "-юю",
-    /// "-ую"); after "конечно" the б key is a comma.
+    /// the ending it forms is one Russian really builds: "-лю", "-ью", "-юю",
+    /// "-ую", or any "…ю" ending the frequency list carries often enough
+    /// ("Китаю", "гоню", "колю"). After "конечно" the б key is a comma.
     fn punctuation_decision(&self, token: &str) -> Option<Decision> {
         let chars: Vec<char> = token.chars().collect();
         // How many of the last keys are punctuation typed in the Russian layout.
@@ -825,7 +840,15 @@ impl Engine {
                         .model
                         .ru
                         .has_word(&before.chars().take(before.chars().count() - 1).collect::<String>()));
-            if stem_is_word && !is_letter_tail(&growing) {
+            // L-45 (the user's rule): a `ю` that closes the word with an ending
+            // Russian really builds often enough is a letter, even when the stem
+            // in front of it is already a complete word — "Китаю", "гоню", "колю"
+            // are words, not "Кита" plus a stray dot key. Only an ending the
+            // frequency list does not know ("приветю", "миню", "работаетю") is
+            // the `.` key. The `,` and `;` keys keep the stricter old rule.
+            let ю_is_letter = matches!(c, 'ю' | 'Ю')
+                && self.model.ru.ending_lp(&growing).unwrap_or(f32::MIN) >= -11.0;
+            if stem_is_word && !is_letter_tail(&growing) && !ю_is_letter {
                 self.note(format!("skip {token}: {before} is already a complete word"));
                 break;
             }
@@ -1104,6 +1127,15 @@ impl Engine {
             return None;
         }
         let cur = script_of(&letters)?;
+        // L-45: a token that is itself a word of the layout the user is typing in
+        // is not a mirror image of the other language, however the character model
+        // scores it — "гиг" is a gig, not "ubu" mistyped.
+        if cur == Script::Cyrillic
+            && (self.lexicon.is_ru(&letters) || self.lexicon.is_ru_abbrev(&letters))
+        {
+            self.note(format!("skip {token}: a short Russian word of the dictionary"));
+            return None;
+        }
         if self.model.is_tech(&letters)
             || self
                 .cfg
@@ -1343,6 +1375,15 @@ pub fn decide_with(&self, token: &str, prev: &str) -> Option<Decision> {
             return None;
         }
         let cur = script_of(&letters)?;
+        // L-45: the same protection as in `short_word_decision`: the curated
+        // dictionary knows this word of the layout in use, so the mirror is not
+        // a plausible reading.
+        if cur == Script::Cyrillic
+            && (self.lexicon.is_ru(&letters) || self.lexicon.is_ru_abbrev(&letters))
+        {
+            self.note(format!("skip {token}: a short Russian word of the dictionary"));
+            return None;
+        }
 
         // Identifiers, URLs and filenames are left alone even if the mirror
         // form looks like a word of the other language.
@@ -1761,6 +1802,32 @@ mod tests {
         }
         for junk in ["сиж", "щдб"] {
             assert!(e.decide(junk).is_none(), "{junk} has no Russian reading");
+        }
+    }
+
+    /// L-45: the `ю` that closes a word Russian really builds is a letter, not
+    /// the `.` key — even when the stem in front of it is a complete word. "Китаю"
+    /// is a word form; "приветю" is "привет" plus the dot key.
+    #[test]
+    fn a_word_ending_in_yu_keeps_its_yu() {
+        let e = engine();
+        for word in [
+            "Китаю", "китаю", "гоню", "колю", "пялю", "стою", "мечтаю", "поздравляю",
+        ] {
+            assert!(e.decide(word).is_none(), "{word} keeps its ю");
+        }
+        for (typed, want) in [
+            ("приветю", "привет."),
+            ("работаетю", "работает."),
+            ("миню", "мин."),
+            ("фактбю", "факт,."),
+            ("конечноб", "конечно,"),
+        ] {
+            let d = e
+                .decide(typed)
+                .unwrap_or_else(|| panic!("{typed} should give back its punctuation"));
+            assert_eq!(d.converted, want, "{typed}");
+            assert!(!d.flip, "{typed}: punctuation does not switch the layout");
         }
     }
 

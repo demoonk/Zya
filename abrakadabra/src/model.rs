@@ -47,8 +47,11 @@ pub struct Lang {
     /// computed once at load time so `top_words` is both correct and
     /// deterministic across runs (L-13).
     top: Vec<String>,
-    /// Every three-letter tail that really closes a word of this language.
-    endings: HashSet<usize>,
+    /// Every three-letter tail that really closes a word of this language, with
+    /// the highest log frequency among the words that end that way. The value is
+    /// what separates an ending Russian actually builds ("-таю", "-оню") from a
+    /// scrap the 50k corpus happened to contain ("-етю").
+    endings: HashMap<usize, f32>,
 }
 
 impl Lang {
@@ -92,13 +95,17 @@ impl Lang {
                 .then_with(|| a.0.cmp(&b.0))
         });
         let top: Vec<String> = ranked.into_iter().map(|(w, _)| w).collect();
-        let mut endings: HashSet<usize> = HashSet::with_capacity(words.len());
-        for w in words.keys() {
+        let mut endings: HashMap<usize, f32> = HashMap::with_capacity(words.len());
+        for (w, &lp) in words.iter() {
             let tail: Vec<usize> = w.chars().filter_map(|c| idx.get(&c).copied()).collect();
             if tail.len() >= 3 {
-                endings.insert(
-                    (tail[tail.len() - 3] * n + tail[tail.len() - 2]) * n + tail[tail.len() - 1],
-                );
+                let key = (tail[tail.len() - 3] * n + tail[tail.len() - 2]) * n + tail[tail.len() - 1];
+                match endings.get_mut(&key) {
+                    Some(best) => *best = lp.max(*best),
+                    None => {
+                        endings.insert(key, lp);
+                    }
+                }
             }
         }
         Lang {
@@ -177,17 +184,26 @@ impl Lang {
     /// `,`/`.`/`;` keys that sit under б, ю and ж: "фактб" ends in "ктб", which
     /// no Russian word does, while "мышью" ends in "ью", which is ordinary.
     pub fn ends_like_word(&self, w: &str) -> bool {
-        let w = Self::normalize(w);
-        let tail: Vec<usize> = w
-            .chars()
-            .filter_map(|c| self.idx.get(&c).copied())
-            .collect();
-        if tail.len() < 3 {
-            return self.words.contains_key(&w);
+        match self.ending_key(w) {
+            Some(key) => self.endings.contains_key(&key),
+            None => self.words.contains_key(&Self::normalize(w)),
         }
-        let key =
-            (tail[tail.len() - 3] * self.n + tail[tail.len() - 2]) * self.n + tail[tail.len() - 1];
-        self.endings.contains(&key)
+    }
+
+    /// Highest log frequency among the dictionary words that end with the last
+    /// three letters of `w`. `None` when no word of the list ends that way, which
+    /// lets the caller tell a common Russian ending from a rare corpus scrap.
+    pub fn ending_lp(&self, w: &str) -> Option<f32> {
+        self.ending_key(w).and_then(|key| self.endings.get(&key).copied())
+    }
+
+    fn ending_key(&self, w: &str) -> Option<usize> {
+        let w = Self::normalize(w);
+        let tail: Vec<usize> = w.chars().filter_map(|c| self.idx.get(&c).copied()).collect();
+        if tail.len() < 3 {
+            return None;
+        }
+        Some((tail[tail.len() - 3] * self.n + tail[tail.len() - 2]) * self.n + tail[tail.len() - 1])
     }
 
     /// Log frequency of a dictionary word, `None` if it is not in the list.

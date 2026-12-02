@@ -1570,9 +1570,11 @@ fn main() -> anyhow::Result<()> {
                     "",
                     Some((token.clone(), Some(' '))),
                     &None,
+                    &None,
                     true,
                     engine.cfg.smart_undo,
                     &|s| engine.believable_word(s),
+                    &|s| engine.ending_is_letter(s),
                 );
                 let mirrored = crate::layout::map_word(token);
                 let letters = |s: &str| -> String {

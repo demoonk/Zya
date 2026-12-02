@@ -157,7 +157,7 @@ const MODAL_GRAB_H: i32 = 40;
 // Printed in the settings card next to the switch: what "умная отмена" does.
 // The lines are broken by hand: DrawTextW clips this block at the right edge of
 // the column instead of wrapping it, so each line has to fit in 416 design px.
-const SMART_UNDO_TEXT: &str = "Первый Break читает буквы вместо знаков:\n«…ю» → «… .», «…б» → «…,», «…ж» → «…;»\nВторой Break на том же слове возвращает\nтекст до первого нажатия. Без неё — зеркало.";
+const SMART_UNDO_TEXT: &str = "Первый Break читает буквы вместо знаков:\n«…ю» → «… .», «…б» → «…,», «…ж» → «…;»\nВторой Break на том же слове возвращает\nто, что было набрано. Без неё — зеркало.";
 
 const IGNORE_CARD_Y: i32 = 88;
 const IGNORE_CARD_H: i32 = 156;

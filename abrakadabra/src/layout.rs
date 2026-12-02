@@ -229,13 +229,20 @@ pub fn mirror_token(token: &str) -> String {
 /// taken verbatim from the record. Mirroring it again is the dangerous part: a
 /// token the automatic layer has already half-corrected ("факт,." -> "фактб;")
 /// loses or gains a character on every pass.
+///
+/// L-45: `auto` is the last token the automatic layer rewrote, as
+/// (text the user actually typed, text after the fix, boundary, layout before).
+/// When Break is pressed on such a token, the text the second press gives back is
+/// the original input, not the corrected form the automatic layer produced.
 pub fn plan_manual_move(
     word: &str,
     closed: Option<(String, Option<char>)>,
     manual: &Option<(String, String, Option<char>, bool)>,
+    auto: &Option<(String, String, Option<char>, bool)>,
     russian: bool,
     smart: bool,
     believable: &dyn Fn(&str) -> bool,
+    ending_is_letter: &dyn Fn(&str) -> bool,
 ) -> Option<ManualMove> {
     let (token, boundary) = if !word.is_empty() {
         (word.to_string(), None)
@@ -269,8 +276,21 @@ pub fn plan_manual_move(
     // and came out as `б` `ю` `ж`.
     let mirrored = mirror_token(&token);
     let mirror_ok = mirrored != token && believable(&mirrored);
+    // What the second press has to give back. Normally the token as it stands;
+    // when the automatic layer changed it a moment ago, the user's own input.
+    // If the automatic fix was itself just a mirror, the original and the mirror
+    // are the same text, and the classic toggle is the better answer.
+    let (before, russian_before) = match auto {
+        Some((original, corrected, b, was_russian))
+            if *corrected == token && *b == boundary && *original != token
+                && *original != mirrored =>
+        {
+            (original.clone(), *was_russian)
+        }
+        _ => (token.clone(), russian),
+    };
 
-    if smart && !mirror_ok {
+    if smart && !mirror_ok && !ending_is_letter(&token) {
         // Longest run first: in "фактбю" the tail is `,.` (the user pressed the
         // comma and the dot), not just the last `ю`. Trying the shortest run first
         // would leave the `б` in the word and produce "фактб.".
@@ -278,7 +298,7 @@ pub fn plan_manual_move(
             if believable(&stem) {
                 let to = format!("{stem}{signs}");
                 return Some(ManualMove {
-                    undo: Some((token.clone(), to.clone(), boundary, russian)),
+                    undo: Some((before.clone(), to.clone(), boundary, russian_before)),
                     from: token,
                     to,
                     boundary,
@@ -292,7 +312,7 @@ pub fn plan_manual_move(
     if mirrored != token {
         let russian_after = mirrored.chars().any(is_cyrillic);
         return Some(ManualMove {
-            undo: Some((token.clone(), mirrored.clone(), boundary, russian)),
+            undo: Some((before, mirrored.clone(), boundary, russian_before)),
             from: token,
             to: mirrored,
             boundary,
@@ -328,6 +348,12 @@ mod tests {
             "привет", "мир", "факт", "да", "по", "iface", "коронавируса", "колю", "gps", "it",
         ];
         WORDS.contains(&letters.as_str())
+    }
+
+    /// L-45 stand-in for the frequency check: here `ю` closes a real ending only
+    /// for the words this miniature dictionary carries.
+    fn ending_is_letter(s: &str) -> bool {
+        believable(s) && s.ends_with('ю')
     }
 
     #[test]
@@ -421,9 +447,11 @@ mod tests {
             "",
             Some(("привет".to_string(), Some(' '))),
             &None,
+            &None, 
             true,
             true,
             &believable,
+            &ending_is_letter,
         )
         .expect("Break has a token to switch");
         assert_eq!(first.from, "привет");
@@ -435,9 +463,11 @@ mod tests {
             "",
             Some((first.to.clone(), Some(' '))),
             &first.undo,
+            &None, 
             false,
             true,
             &believable,
+            &ending_is_letter,
         )
         .expect("the second Break is an undo");
         assert_eq!(second.to, "привет", "the undo must be the original text");
@@ -455,20 +485,61 @@ mod tests {
             "",
             Some(("afrtбю".to_string(), None)),
             &manual,
+            &None, 
             false,
             true,
             &believable,
+            &ending_is_letter,
         )
         .expect("the second press is an undo");
         assert_eq!(mv.to, "факт,.");
         assert!(mv.russian_after);
     }
 
+    /// L-45: the automatic layer turned the typed "Китаю" into "Кита.". The first
+    /// Break mirrors the token that is on screen; the second one has to give back
+    /// what the user actually typed, not the corrected text.
+    #[test]
+    fn the_undo_restores_the_input_eaten_by_the_auto_layer() {
+        let auto = Some(("Китаю".to_string(), "Кита.".to_string(), Some(' '), true));
+        let first = plan_manual_move(
+            "",
+            Some(("Кита.".to_string(), Some(' '))),
+            &None,
+            &auto,
+            true,
+            true,
+            &believable,
+            &ending_is_letter,
+        )
+        .expect("Break has a token to switch");
+        assert_eq!(first.from, "Кита.");
+        assert_eq!(first.to, "Rbnf.");
+        assert!(!first.russian_after, "the mirror is Latin");
+
+        let second = plan_manual_move(
+            "",
+            Some((first.to.clone(), Some(' '))),
+            &first.undo,
+            &auto,
+            first.russian_after,
+            true,
+            &believable,
+            &ending_is_letter,
+        )
+        .expect("the second press is an undo");
+        assert_eq!(second.to, "Китаю", "the undo is the original input");
+        assert!(second.russian_after, "the layout goes back with the word");
+        assert!(second.undo.is_none(), "the record is spent after one press");
+    }
+
     #[test]
     fn the_undo_only_applies_to_the_token_it_was_recorded_for() {
         let manual = Some(("привет".to_string(), "ghbdtn".to_string(), None, true));
         // The user carried on typing: Break now works on the new token.
-        let mv = plan_manual_move("yjkyf", None, &manual, false, true, &believable).expect("a new token");
+        let mv = plan_manual_move("yjkyf", None, &manual,
+ &None,  false, true, &believable,
+ &ending_is_letter).expect("a new token");
         assert_eq!(mv.from, "yjkyf");
         assert_eq!(mv.to, "нолна");
         assert!(mv.russian_after);
@@ -481,9 +552,10 @@ mod tests {
                 "",
                 Some(("12345".to_string(), None)),
                 &None,
+                &None, 
                 false,
                 true,
-                &believable
+                &believable, &ending_is_letter
             )
             .is_none(),
             "digits have no other layout"
@@ -498,9 +570,11 @@ mod tests {
             "",
             Some(("коронавирусаю".to_string(), Some(' '))),
             &None,
+            &None, 
             true,
             true,
             &believable,
+            &ending_is_letter,
         )
         .expect("Break has a token to switch");
         assert_eq!(mv.from, "коронавирусаю");
@@ -512,9 +586,11 @@ mod tests {
             "",
             Some((mv.to.clone(), Some(' '))),
             &mv.undo,
+            &None, 
             true,
             true,
             &believable,
+            &ending_is_letter,
         )
         .expect("the second press is an undo");
         assert_eq!(back.to, "коронавирусаю", "the undo is verbatim, not another mirror");
@@ -528,9 +604,11 @@ mod tests {
             "",
             Some(("колю".to_string(), Some(' '))),
             &None,
+            &None, 
             true,
             true,
             &believable,
+            &ending_is_letter,
         )
         .expect("Break still mirrors the whole word");
         assert_eq!(mv.to, "rjk.", "the classic mirror of «колю», not «кол.»");
@@ -545,9 +623,11 @@ mod tests {
             "",
             Some(("Даб".to_string(), Some(' '))),
             &None,
+            &None, 
             true,
             true,
             &believable,
+            &ending_is_letter,
         )
         .expect("the comma key can be read back");
         assert_eq!(mv.to, "Да,", "the capital stays, the eaten comma comes back");
@@ -561,9 +641,11 @@ mod tests {
             "",
             Some(("ifaceб".to_string(), Some(' '))),
             &None,
+            &None, 
             true,
             true,
             &believable,
+            &ending_is_letter,
         )
         .expect("iface is a word, so the trailing letter is the dot");
         assert_eq!(mv.to, "iface,");
@@ -577,9 +659,11 @@ mod tests {
             "",
             Some(("поююю".to_string(), Some(' '))),
             &None,
+            &None, 
             true,
             true,
             &believable,
+            &ending_is_letter,
         )
         .expect("the run of ю is a run of dots");
         assert_eq!(mv.to, "по...");
@@ -590,7 +674,9 @@ mod tests {
     /// "б" at the end of the word.
     #[test]
     fn a_comma_and_a_dot_are_read_together() {
-        let mv = plan_manual_move("фактбю", None, &None, true, true, &believable)
+        let mv = plan_manual_move("фактбю", None, &None,
+ &None,  true, true, &believable,
+ &ending_is_letter)
             .expect("the tail is punctuation");
         assert_eq!(mv.to, "факт,.");
     }
@@ -602,9 +688,11 @@ mod tests {
             "",
             Some(("ПЗЫб".to_string(), Some(' '))),
             &None,
+            &None, 
             true,
             true,
             &believable,
+            &ending_is_letter,
         )
         .expect("GPS is the only reading that makes sense");
         assert_eq!(mv.to, "GPS,");
@@ -618,9 +706,11 @@ mod tests {
             "",
             Some(("коронавирусаю".to_string(), Some(' '))),
             &None,
+            &None, 
             true,
             true,
             &believable,
+            &ending_is_letter,
         )
         .expect("the smart reading has a tail to cut");
         assert_eq!(smart.to, "коронавируса.");
@@ -629,9 +719,11 @@ mod tests {
             "",
             Some(("коронавирусаю".to_string(), Some(' '))),
             &None,
+            &None, 
             true,
             false,
             &believable,
+            &ending_is_letter,
         )
         .expect("the classic Break mirrors the whole token");
         assert_eq!(classic.to, "rjhjyfdbhecf.");
@@ -645,9 +737,11 @@ mod tests {
             "",
             Some(("привет".to_string(), Some(' '))),
             &None,
+            &None, 
             true,
             false,
             &believable,
+            &ending_is_letter,
         )
         .expect("the classic Break mirrors");
         assert_eq!(first.to, "ghbdtn");
@@ -660,9 +754,11 @@ mod tests {
             "",
             Some((first.to.clone(), Some(' '))),
             &stale,
+            &None, 
             false,
             false,
             &believable,
+            &ending_is_letter,
         )
         .expect("the second classic press mirrors back");
         assert_eq!(second.to, "привет");

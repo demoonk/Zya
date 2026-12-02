@@ -32,6 +32,9 @@ pub const RU_SHORT: &[&str] = &[
     "над", "под", "сам", "нет", "его", "все", "всю", "той", "уже", "три", "две", "оно", "они",
     "так", "ну", "обо", "эти", "вот", "или", "для", "про", "сей", "чем", "как", "что", "где",
     "её", "ёй", "кто", "неё", "нее", "неё", "ней", "чем", "как",
+    // L-45: a short loanword the frequency corpus does not carry. Without it the
+    // mirror rule turns "гиг" into "ubu".
+    "гиг",
 ];
 
 /// Russian single-letter abbreviations that stay Cyrillic in technical text.

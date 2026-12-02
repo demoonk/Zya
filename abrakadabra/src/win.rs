@@ -420,6 +420,12 @@ pub struct App {
     /// text exactly as it was — re-mirroring it through the engine can turn a
     /// half-corrected token into something else.
     manual_swap: Option<(String, String, Option<char>, bool)>,
+    /// L-45: the last token the automatic layer rewrote, recorded as
+    /// (text as the user typed it, text after the fix, boundary key, layout
+    /// before the fix). Break's second press gives back the *typed* text, not
+    /// the corrected one — "Китаю" became "Кита." on its own, and pressing
+    /// Break twice has to put "Китаю" back.
+    auto_record: Option<(String, String, Option<char>, bool)>,
 }
 
 static APP: OnceLock<Mutex<App>> = OnceLock::new();
@@ -616,6 +622,7 @@ fn app() -> &'static Mutex<App> {
             foreign: false,
             recent_flips: Vec::new(),
             manual_swap: None,
+            auto_record: None,
         })
     })
 }
@@ -1785,6 +1792,7 @@ unsafe fn selection_gesture(op: SelOp, lang: u32, scope: Scope) {
     a.closed = Some((text, None));
     a.last = None;
     a.manual_swap = None;
+    a.auto_record = None;
     a.selection_done = true;
     sync_tray(&a);
 }
@@ -1859,6 +1867,7 @@ unsafe extern "system" fn mouse_proc(code: i32, wparam: WPARAM, lparam: LPARAM) 
             a.last = None;
             a.last_boundary = None;
             a.manual_swap = None;
+            a.auto_record = None;
             a.selection_done = false;
         }
     }
@@ -1893,9 +1902,11 @@ fn swap_last_token(a: &mut App) {
         &a.word,
         a.closed.clone(),
         &a.manual_swap,
+        &a.auto_record,
         a.lang == RU_LANGID,
         a.smart_undo,
         &|s| a.engine.believable_word(s),
+        &|s| a.engine.ending_is_letter(s),
     ) else {
         return;
     };
@@ -2065,6 +2076,7 @@ fn plan_correction(a: &mut App, word: &str, c: char) -> Option<Correction> {
 
     if !a.auto {
         a.last = None;
+        a.auto_record = None;
         return None;
     }
 
@@ -2075,6 +2087,7 @@ fn plan_correction(a: &mut App, word: &str, c: char) -> Option<Correction> {
     }
     if unsafe { context_blocked(a) } {
         a.last = None;
+        a.auto_record = None;
         return None;
     }
     if verbose() {
@@ -2090,6 +2103,7 @@ fn plan_correction(a: &mut App, word: &str, c: char) -> Option<Correction> {
         Some(d) => d,
         None => {
             a.last = None;
+            a.auto_record = None;
             a.prev_word = word.to_string();
             return None;
         }
@@ -2111,6 +2125,7 @@ fn plan_correction(a: &mut App, word: &str, c: char) -> Option<Correction> {
             )));
         }
         a.last = None;
+        a.auto_record = None;
         return None;
     }
 
@@ -2160,6 +2175,8 @@ unsafe fn commit_correction(correction: &Correction, word: &str) -> bool {
     );
 
     let mut a = app().lock().unwrap_or_else(|error| error.into_inner());
+    // The layout the keystrokes arrived in, before this correction flips it.
+    let russian_before = a.lang == RU_LANGID;
     if n == 0 {
         // L-04: SendInput injected nothing (UIPI, BlockInput, a protected field,
         // another input desktop). Nothing reached the application, so the
@@ -2167,6 +2184,7 @@ unsafe fn commit_correction(correction: &Correction, word: &str) -> bool {
         // as the user typed it.
         a.last = None;
         a.last_boundary = None;
+        a.auto_record = None;
         a.prev_word = word.to_string();
         if verbose() {
             defer(Deferred::Note(format!(
@@ -2204,6 +2222,20 @@ unsafe fn commit_correction(correction: &Correction, word: &str) -> bool {
     a.closed = Some((d.converted.clone(), Some(correction.boundary)));
     a.last = Some(d.clone());
     a.last_boundary = Some(correction.boundary);
+    // L-45: keep what the user actually typed. Break pressed twice on this token
+    // writes the original input back, not the text the automatic layer produced.
+    // The boundary key is not part of the word: `? & / ^` were glued to the
+    // token by the split in `decide_with`, so it is trimmed off here.
+    let mut typed = d.original.clone();
+    if typed.ends_with(correction.boundary) {
+        typed.pop();
+    }
+    a.auto_record = Some((
+        typed,
+        d.converted.clone(),
+        Some(correction.boundary),
+        russian_before,
+    ));
     true
 }
 
@@ -2571,6 +2603,7 @@ unsafe extern "system" fn hook_proc(code: i32, wparam: WPARAM, lparam: LPARAM) -
         a.last = None;
         // The text the Break undo would restore no longer exists.
         a.manual_swap = None;
+        a.auto_record = None;
         return CallNextHookEx(None, code, wparam, lparam);
     }
 

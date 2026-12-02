@@ -35,6 +35,10 @@ pub struct Sim {
     /// Последнее ручное переключение: (до, после, граница, раскладка до). Второй
     /// Break возвращает текст дословно, без нового зеркального прохода.
     manual: Option<(String, String, Option<char>, bool)>,
+    /// L-45: последнее автоисправление: (что пользователь набрал, что получилось,
+    /// граница, раскладка до). Второй Break возвращает набранный текст, а не
+    /// исправленный.
+    auto_fixed: Option<(String, String, Option<char>, bool)>,
 }
 
 fn is_code_char(c: char) -> bool {
@@ -73,6 +77,7 @@ impl Sim {
             log: Vec::new(),
             closed: None,
             manual: None,
+            auto_fixed: None,
         }
     }
 
@@ -158,10 +163,19 @@ impl Sim {
             return;
         }
         let prev = self.prev.clone();
+        self.auto_fixed = None;
         match engine.decide_guarded(word, &prev) {
             Some(d) => {
                 self.switches += 1;
                 self.log.push((word.to_string(), d.converted.clone()));
+                // L-45: remember what the user actually typed, so a second Break
+                // press can give the original input back.
+                self.auto_fixed = Some((
+                    word.to_string(),
+                    d.converted.clone(),
+                    Some(c),
+                    self.russian,
+                ));
                 // Хук стирает исходный токен, печатает зеркальную форму и
                 // перепечатывает клавишу границы: после смены раскладки она дала
                 // бы другой символ.
@@ -200,9 +214,11 @@ impl Sim {
             &self.word,
             self.closed.clone(),
             &self.manual,
+            &self.auto_fixed,
             self.russian,
             engine.cfg.smart_undo,
             &|s| engine.believable_word(s),
+            &|s| engine.ending_is_letter(s),
         ) else {
             return;
         };
@@ -726,8 +742,9 @@ pub fn sim_test() -> anyhow::Result<()> {
         }
     }
 
-    // Слово, уже исправленное автоматикой ("фактбю" -> "факт,."), при втором
-    // Break должно вернуться дословно, а не конвертироваться ещё раз.
+    // L-45: the automatic layer rewrote "фактбю" into "факт,.". Break mirrors that
+    // token; the second Break on the same token gives back the keys the user
+    // actually pressed — the original input, not the corrected text.
     {
         total += 1;
         let mut sim = Sim::new(false);
@@ -737,7 +754,7 @@ pub fn sim_test() -> anyhow::Result<()> {
         let mirrored = sim.out.clone();
         sim.press_break(&engine);
         let restored = sim.out.clone();
-        if fixed == "факт,. " && mirrored == "afrnбю " && restored == "факт,. " {
+        if fixed == "факт,. " && mirrored == "afrn,. " && restored == "фактбю " {
             ok += 1;
             println!("OK  : Break дважды над исправленным: {fixed:?} -> {mirrored:?} -> {restored:?}");
         } else {
@@ -760,6 +777,24 @@ pub fn sim_test() -> anyhow::Result<()> {
             println!("OK  : Break по новому слову: {after:?} -> {:?}", sim.out);
         } else {
             println!("FAIL: Break по новому слову: {after:?} -> {:?}", sim.out);
+        }
+    }
+
+    // L-45: "Китаю" is a word, so its `ю` is not the `.` key. Break mirrors the
+    // whole word, and the press after it gives back exactly what was typed.
+    {
+        total += 1;
+        let mut sim = Sim::new(false);
+        sim.press_text(&engine, &keys_of("Китаю "));
+        let typed = sim.out.clone();
+        sim.press_break(&engine);
+        let mirrored = sim.out.clone();
+        sim.press_break(&engine);
+        if typed == "Китаю " && mirrored == "Rbnf. " && sim.out == "Китаю " {
+            ok += 1;
+            println!("OK  : ю в конце слова: {typed:?} -> {mirrored:?} -> {:?}", sim.out);
+        } else {
+            println!("FAIL: ю в конце слова: {typed:?} -> {mirrored:?} -> {:?}", sim.out);
         }
     }
 
@@ -1726,6 +1761,48 @@ mod tests {
         let e = engine();
         let (got, sw) = type_keys(&e, &keys_of("клуб "), false);
         assert_eq!(got, "клуб ", "клуб is a word, the letter stays");
+        assert_eq!(sw, 0);
+    }
+
+    /// L-45: "Китаю" is a word, so its `ю` is not the `.` key. Break mirrors it
+    /// once and the second press on the same token gives back the typed input.
+    #[test]
+    fn a_word_ending_in_yu_survives_and_break_gives_it_back() {
+        let e = engine();
+        let mut sim = Sim::new(false); // Russian layout
+        sim.press_text(&e, &keys_of("Китаю "));
+        assert_eq!(sim.out, "Китаю ", "the ending ю is a letter");
+        assert_eq!(sim.switches, 0, "nothing was rewritten");
+        sim.press_break(&e);
+        let mirrored = sim.out.clone();
+        sim.press_break(&e);
+        assert_eq!(mirrored, "Rbnf. ", "the first Break mirrors the token");
+        assert_eq!(sim.out, "Китаю ", "the second Break returns the original input");
+        assert!(sim.layout_is_russian(), "the layout goes back with the word");
+    }
+
+    /// L-45: the automatic layer rewrote "фактбю" into "факт,.". Break twice on
+    /// that token restores the keys the user actually pressed.
+    #[test]
+    fn break_twice_returns_the_keys_the_user_pressed() {
+        let e = engine();
+        let mut sim = Sim::new(false);
+        sim.press_text(&e, "afrn,. ");
+        assert_eq!(sim.out, "факт,. ", "the punctuation came back on its own");
+        sim.press_break(&e);
+        let mirrored = sim.out.clone();
+        sim.press_break(&e);
+        assert_ne!(mirrored, sim.out, "the second press is an undo, not a new mirror");
+        assert_eq!(sim.out, "фактбю ", "the undo is the original typed token");
+    }
+
+    /// L-45: a short loanword from the dictionary is not a mistyped mirror.
+    #[test]
+    fn a_short_dictionary_word_is_not_mirrored() {
+        let e = engine();
+        assert!(e.decide("гиг").is_none(), "гиг stays гиг");
+        let (got, sw) = type_keys(&e, &keys_of("гиг "), false);
+        assert_eq!(got, "гиг ");
         assert_eq!(sw, 0);
     }
 
