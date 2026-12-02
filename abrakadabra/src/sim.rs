@@ -742,9 +742,9 @@ pub fn sim_test() -> anyhow::Result<()> {
         }
     }
 
-    // L-45: the automatic layer rewrote "фактбю" into "факт,.". Break mirrors that
-    // token; the second Break on the same token gives back the keys the user
-    // actually pressed — the original input, not the corrected text.
+    // L-45: the automatic layer rewrote "фактбю" into "факт,.". The typed form is
+    // not a word, so the second Break keeps the classic mirror instead of bringing
+    // the typo back. A typed form that *is* a word ("Китаю" -> "Кита.") is restored.
     {
         total += 1;
         let mut sim = Sim::new(false);
@@ -754,12 +754,12 @@ pub fn sim_test() -> anyhow::Result<()> {
         let mirrored = sim.out.clone();
         sim.press_break(&engine);
         let restored = sim.out.clone();
-        if fixed == "факт,. " && mirrored == "afrn,. " && restored == "фактбю " {
+        if fixed == "факт,. " && mirrored == "afrn,. " && restored == "факт,. " {
             ok += 1;
-            println!("OK  : Break дважды над исправленным: {fixed:?} -> {mirrored:?} -> {restored:?}");
+            println!("OK  : Break дважды над исправлением: {fixed:?} -> {mirrored:?} -> {restored:?}");
         } else {
             println!(
-                "FAIL: Break дважды над исправленным: {fixed:?} -> {mirrored:?} -> {restored:?}"
+                "FAIL: Break дважды над исправлением: {fixed:?} -> {mirrored:?} -> {restored:?}"
             );
         }
     }
@@ -1781,10 +1781,11 @@ mod tests {
         assert!(sim.layout_is_russian(), "the layout goes back with the word");
     }
 
-    /// L-45: the automatic layer rewrote "фактбю" into "факт,.". Break twice on
-    /// that token restores the keys the user actually pressed.
+    /// L-45: the automatic layer rewrote "фактбю" into "факт,.". A second Break on
+    /// a token whose typed form is not a word keeps the classic toggle: the fix
+    /// was right, so giving back the keys would only bring the typo back.
     #[test]
-    fn break_twice_returns_the_keys_the_user_pressed() {
+    fn break_twice_on_a_corrected_typo_keeps_the_fix() {
         let e = engine();
         let mut sim = Sim::new(false);
         sim.press_text(&e, "afrn,. ");
@@ -1793,7 +1794,35 @@ mod tests {
         let mirrored = sim.out.clone();
         sim.press_break(&e);
         assert_ne!(mirrored, sim.out, "the second press is an undo, not a new mirror");
-        assert_eq!(sim.out, "фактбю ", "the undo is the original typed token");
+        assert_eq!(sim.out, "факт,. ", "the undo is the corrected token, not the typo");
+    }
+
+    #[test]
+    fn a_sign_glued_to_a_word_is_the_letter_under_it() {
+        let e = engine();
+        // "продолжи" typed with the layout still in English.
+        let mut sim = Sim::new(true);
+        sim.press_text(&e, "ghjljk;b ");
+        assert_eq!(sim.out, "продолжи ");
+
+        // Break on the same word mirrors the `;` to `ж` as well.
+        let mut sim = Sim::new(true);
+        sim.press_text(&e, "ghjljk;b");
+        sim.press_break(&e);
+        assert_eq!(sim.out, "продолжи");
+
+        // A sign closed by a space is still a sign.
+        let mut sim = Sim::new(true);
+        sim.press_text(&e, "ghjljk; ");
+        assert_eq!(sim.out, "продол; ");
+
+        // Break twice on the glued word: mirror, then back.
+        let mut sim = Sim::new(true);
+        sim.press_text(&e, "ghjljk;b ");
+        sim.press_break(&e);
+        assert_eq!(sim.out, "ghjljk;b ");
+        sim.press_break(&e);
+        assert_eq!(sim.out, "продолжи ");
     }
 
     /// L-45: a short loanword from the dictionary is not a mistyped mirror.

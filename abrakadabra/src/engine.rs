@@ -908,33 +908,27 @@ impl Engine {
             return None;
         }
         let full: String = token.chars().map(|c| map_key(c).unwrap_or(c)).collect();
-        // The "keep the punctuation" reading is only possible when the token's
-        // punctuation is one run of `,` `.` `;` at the very end: "ghbdtn," is
-        // "привет,". A medial `[` in "clj[kb" or a leading `;` in ";enrb[" is
-        // the Russian "х"/"ж", and `[` `]` `'` are never word-final punctuation
-        // in normal text — they only ever mean "х", "ъ", "э".
-        let trailing_punct = token
-            .chars()
-            .rev()
-            .take_while(|c| matches!(c, ',' | '.' | ';' | ':'))
-            .count();
-        let all_punct = token.chars().filter(|c| !c.is_alphabetic()).count();
-        let keep: String = if trailing_punct == 0 || trailing_punct != all_punct {
-            token.to_string()
-        } else {
-            let head_len = token.chars().count() - trailing_punct;
-            token
-                .chars()
-                .enumerate()
-                .map(|(i, c)| {
-                    if i < head_len && c.is_alphabetic() {
-                        map_key(c).unwrap_or(c)
-                    } else {
-                        c
-                    }
-                })
-                .collect()
-        };
+        // The "keep the punctuation" reading. L-46: a sign is a sign only when
+        // nothing is glued to its right. In "ghjljk;b," the `;` sits inside the
+        // word and is the letter `ж`, while the final `,` really is a comma:
+        // "продолжи,", not "продолжиб". Brackets and quotes never mean
+        // punctuation in Russian text, so they always mirror to their letter.
+        let chars: Vec<char> = token.chars().collect();
+        let keep: String = chars
+            .iter()
+            .enumerate()
+            .map(|(i, &c)| {
+                if c.is_alphabetic() {
+                    return map_key(c).unwrap_or(c);
+                }
+                if matches!(c, ',' | '.' | ';' | ':')
+                    && !chars[i + 1..].first().is_some_and(|n| n.is_alphabetic())
+                {
+                    return c;
+                }
+                map_key(c).unwrap_or(c)
+            })
+            .collect();
         if full == token && keep == token {
             return None;
         }
@@ -1829,6 +1823,25 @@ mod tests {
             assert_eq!(d.converted, want, "{typed}");
             assert!(!d.flip, "{typed}: punctuation does not switch the layout");
         }
+    }
+
+    /// L-46: a `,` `.` `;` `:` glued to a letter is that letter; the same key with
+    /// a space, a digit or nothing after it stays punctuation. Both readings are
+    /// compared, so the token keeps whichever one is a real word.
+    #[test]
+    fn a_sign_glued_inside_a_word_is_the_letter_under_it() {
+        let e = engine();
+        for (typed, want) in [
+            ("ghjljk;b", "продолжи"),
+            ("ghjljk;b,", "продолжи,"),
+            ("lf;t", "даже"),
+            ("ghbdtn,", "привет,"),
+        ] {
+            let d = e.decide(typed).unwrap_or_else(|| panic!("{typed} has no reading"));
+            assert_eq!(d.converted, want, "{typed}");
+        }
+        // A sign in front of a digit is a sign, not a letter.
+        assert!(e.decide("ghjljk;1").is_none(), "a `;` before a digit is punctuation");
     }
 
     #[test]

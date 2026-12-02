@@ -211,15 +211,31 @@ pub fn punctuation_tail(token: &str) -> Vec<(String, String)> {
 
 /// Mirror only the letters of a token. A sign that is already punctuation stays
 /// a sign: "vtyztncz:" is "меняется:", not "меняетсяЖ".
+///
+/// L-46: the rule is about the space after the sign. `,` `.` `;` `:` carry
+/// `б` `ю` `ж` `Ж` on the Russian keys, so a sign glued to a letter on its right
+/// was that letter all along: "ghjljk;b" is "продолжи", not "продол;и". A sign
+/// with a space, a digit or nothing after it is real punctuation.
 pub fn mirror_token(token: &str) -> String {
+    let chars: Vec<char> = token.chars().collect();
+    // A mixed token ("Hello,мир") has no unambiguous layout, so its signs stay.
+    let single_script = script_of(token).is_some();
     token
         .chars()
-        .map(|c| {
+        .enumerate()
+        .map(|(i, c)| {
             if c.is_alphabetic() {
-                map_key(c).unwrap_or(c)
-            } else {
-                c
+                return map_key(c).unwrap_or(c);
             }
+            // Only the keys that really carry a letter in Russian: `, . ; :`.
+            // Brackets and quotes stay signs.
+            if matches!(c, ',' | '.' | ';' | ':')
+                && single_script
+                && chars.get(i + 1).is_some_and(|n| is_latin(*n))
+            {
+                return map_key(c).unwrap_or(c);
+            }
+            c
         })
         .collect()
 }
@@ -277,13 +293,16 @@ pub fn plan_manual_move(
     let mirrored = mirror_token(&token);
     let mirror_ok = mirrored != token && believable(&mirrored);
     // What the second press has to give back. Normally the token as it stands;
-    // when the automatic layer changed it a moment ago, the user's own input.
-    // If the automatic fix was itself just a mirror, the original and the mirror
-    // are the same text, and the classic toggle is the better answer.
+    // when the automatic layer changed it a moment ago, the user's own input —
+    // but only if that input was a real word. "Китаю" -> "Кита." is a mistake
+    // worth undoing; "фактбю" -> "факт,." was a correct fix, and giving back the
+    // typed garbage would only re-import the typo. If the automatic fix was
+    // itself just a mirror, the original and the mirror are the same text, and
+    // the classic toggle is the better answer.
     let (before, russian_before) = match auto {
         Some((original, corrected, b, was_russian))
             if *corrected == token && *b == boundary && *original != token
-                && *original != mirrored =>
+                && *original != mirrored && believable(original) =>
         {
             (original.clone(), *was_russian)
         }
@@ -344,8 +363,9 @@ mod tests {
             .filter(|c| c.is_alphabetic())
             .map(|c| c.to_lowercase().next().unwrap_or(c))
             .collect();
-        const WORDS: [&str; 10] = [
+        const WORDS: [&str; 11] = [
             "привет", "мир", "факт", "да", "по", "iface", "коронавируса", "колю", "gps", "it",
+            "китаю",
         ];
         WORDS.contains(&letters.as_str())
     }
@@ -415,6 +435,22 @@ mod tests {
         // A whole phrase made of keys that are punctuation in the other layout.
         assert_eq!(map_word(":er ~krf"), "Жук Ёлка");
         assert_eq!(map_word("Жук Ёлка"), ":er ~krf");
+    }
+
+    /// L-46: a sign with a letter glued to its right was the Russian key under it.
+    #[test]
+    fn a_sign_inside_a_latin_word_mirrors_as_a_letter() {
+        assert_eq!(mirror_token("ghjljk;b"), "продолжи");
+        assert_eq!(mirror_token("lf;t"), "даже");
+        // A sign closed by the boundary keeps its face.
+        assert_eq!(mirror_token("vtyztncz:"), "меняется:");
+        assert_eq!(mirror_token("ghjljk;"), "продол;");
+        // Mixed scripts have no single layout to read the sign from.
+        assert_eq!(mirror_token("Hello.мир"), "Руддщ.vbh");
+        // In a Russian word a comma between letters is a comma.
+        assert_eq!(mirror_token("факт,но"), "afrn,yj");
+        // A digit after the sign means a number, not a letter.
+        assert_eq!(mirror_token("10.5"), "10.5");
     }
 
     #[test]

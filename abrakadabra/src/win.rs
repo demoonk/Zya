@@ -1454,7 +1454,9 @@ fn swap_case(s: &str) -> String {
 /// in-process; the replacement itself is the application's job.
 fn transform_selection(op: SelOp, selection: &str) -> String {
     match op {
-        SelOp::SwapLayout => crate::layout::map_word(selection),
+        // L-46: the same sign rule as Break — a `,` `.` `;` `:` glued to a letter
+        // is the Russian key under it, a sign with a space after it stays a sign.
+        SelOp::SwapLayout => crate::layout::mirror_token(selection),
         SelOp::Upper => selection.to_uppercase(),
         SelOp::Invert => swap_case(selection),
         SelOp::AddWord => selection.to_string(),
@@ -3550,6 +3552,9 @@ mod tests {
         );
         assert_eq!(transform_selection(SelOp::Invert, "Ghbdtn"), "gHBDTN");
         assert_eq!(transform_selection(SelOp::Invert, "привет"), "ПРИВЕТ");
+        // L-46: the sign glued to a letter is the letter under it.
+        assert_eq!(transform_selection(SelOp::SwapLayout, "ghjljk;b"), "продолжи");
+        assert_eq!(transform_selection(SelOp::SwapLayout, "ghjljk; "), "продол; ");
         // Text that needs no change stays exactly as it was; Cyrillic is
         // mirrored to Latin by the same rule the hook uses for whole words.
         assert_eq!(transform_selection(SelOp::SwapLayout, "привет"), "ghbdtn");
