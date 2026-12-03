@@ -296,13 +296,17 @@ pub fn plan_manual_move(
     // when the automatic layer changed it a moment ago, the user's own input —
     // but only if that input was a real word. "Китаю" -> "Кита." is a mistake
     // worth undoing; "фактбю" -> "факт,." was a correct fix, and giving back the
-    // typed garbage would only re-import the typo. If the automatic fix was
-    // itself just a mirror, the original and the mirror are the same text, and
-    // the classic toggle is the better answer.
+    // typed garbage would only re-import the typo. The same holds for
+    // "моделированиию" -> "моделировании.": the eaten `ю` is the dot key, not an
+    // ending, so the second press stays the classic mirror. If the automatic fix
+    // was itself just a mirror, the original and the mirror are the same text,
+    // and the classic toggle is the better answer.
     let (before, russian_before) = match auto {
         Some((original, corrected, b, was_russian))
             if *corrected == token && *b == boundary && *original != token
-                && *original != mirrored && believable(original) =>
+                && *original != mirrored
+                && believable(original)
+                && ending_is_letter(original) =>
         {
             (original.clone(), *was_russian)
         }

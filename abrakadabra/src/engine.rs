@@ -431,14 +431,14 @@ impl Engine {
         lang.score(&letters).unwrap_or(INVALID) >= floor
     }
 
-    /// L-45: does the `ю` at the end of this token close a real Russian ending,
-    /// or is it the `.` key that sits under it? The ending is judged by the
+    /// L-45: does the letter at the end of this token close a real Russian ending,
+    /// or is it the `,` `.` `;` key that sits under it? The ending is judged by the
     /// frequency list: the strongest word that ends this way must not be rarer
     /// than `-11` in log probability. "таю", "оню", "олю" pass; "етю", "иню",
     /// "каю" do not.
     pub fn ending_is_letter(&self, word: &str) -> bool {
         match word.chars().last() {
-            Some('ю') | Some('Ю') => {
+            Some(c) if matches!(c, 'ю' | 'Ю' | 'б' | 'Б' | 'ж' | 'Ж') => {
                 self.model.ru.ending_lp(word).unwrap_or(f32::MIN) >= -11.0
             }
             _ => false,
@@ -1828,6 +1828,16 @@ mod tests {
     /// L-46: a `,` `.` `;` `:` glued to a letter is that letter; the same key with
     /// a space, a digit or nothing after it stays punctuation. Both readings are
     /// compared, so the token keeps whichever one is a real word.
+    #[test]
+    fn a_trailing_letter_is_a_letter_only_if_the_model_says_so() {
+        let e = engine();
+        assert!(e.ending_is_letter("Китаю"), "ю closes a real Russian ending");
+        assert!(e.ending_is_letter("встаю"));
+        assert!(!e.ending_is_letter("моделированиию"), "the ю is the dot key here");
+        assert!(!e.ending_is_letter("фактбю"));
+        assert!(!e.ending_is_letter("ghjljk;b"));
+    }
+
     #[test]
     fn a_sign_glued_inside_a_word_is_the_letter_under_it() {
         let e = engine();
