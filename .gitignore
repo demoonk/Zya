@@ -1,20 +1,83 @@
-# One-off probe scripts left over from debugging sessions
+# Rust build artifacts
+target/
+
+# Compiled binaries and debug files
+*.exe
+*.dll
+*.pdb
+*.rcgu.o
+
+# Temporary and test output
+*_err.txt
+*_out.txt
+*_run*.txt
+_run_*.txt
+verbose_*.txt
+tg_*.bmp
+tg_*.png
+
+# Scratch logs and dumps produced while debugging locally
+*.log
+*.txt
+/*.txt
+/screen.png
+abrakadabra/screen.png
+abrakadabra/build_*.txt
+abrakadabra/check_errors*.txt
+abrakadabra/e*.txt
+abrakadabra/out_*.txt
+abrakadabra/_static_check/
+abrakadabra/_old_settings.rs
+abrakadabra/data/check/
+data/check/
+abrakadabra/data/tab_*.png
+abrakadabra/data/*.png
+abrakadabra/data/*.bmp
+abrakadabra/data/tray_*.png
+abrakadabra/data/appdata/
+abrakadabra/data/*.old
+abrakadabra/*.bmp
+data/*.bmp
+data/*.png
+data/tdir/
+data/raw_*.html
+@AutomationLog.txt
+
+# The corpus and model data the engine actually reads
+!data/articles/**
+!data/en_50k.txt
+!data/ru_50k.txt
+!data/tech_terms.txt
+!data/tech_ru_terms.txt
+!abrakadabra/data/article_typed.txt
+!abrakadabra/data/article_expected.txt
+!abrakadabra/data/simall.txt
+!abrakadabra/data/tech_stats.txt
+
+# One-off interactive probes used while debugging the raw Win32 UI
 *.py
+abrakadabra/tools/*probe*.py
 abrakadabra/examples/*probe*.rs
 abrakadabra/examples/exclaimkeys.rs
 abrakadabra/examples/keytable.rs
-abrakadabra/tools/*probe*.py
-abrakadabra/tools/movemouse.ps1
 abrakadabra/_numpad_patch.ps1
+abrakadabra/tools/movemouse.ps1
+__pycache__/
+*.pyc
 
-# Local config backups and raw article dumps
+# Local config backups and leftover repository/scratch folders
 abrakadabra/data/config_backup.json
 abrakadabra/data/config_original.json
 data/*.json
-data/tdir/
-data/raw_*.html
+!data/articles/index.json
+.git-abrakadabra-backup/
+release/
+temp_icons/
+*.bak
+*.dib.bak
+@AutomationLog.txt
 
-# Local release notes written before the 0.2 line, and old scratch dirs
+# Notes written by hand during debugging, not part of the product docs
 release_notes_0.1.5.md
 release_notes_0.1.6.md
 release_notes_0.1.8.md
@@ -22,25 +85,3 @@ class_ab_2026-11-26.md
 otchet-analiz-zya-2026-11-21.md
 otchet-errtest-2026-11-24.md
 run_resident.bat
-data/check/
-
-# Rust build outputs of the crate and its one-off example probes
-abrakadabra/release/
-target/
-tools/*.rcgu.o
-
-# A leftover nested repository backup from an earlier restructuring
-.git-abrakadabra-backup/
-abrakadabra/.cargo_check.txt
-.abrakadabra-review_diff.txt
-@AutomationLog.txt
-__pycache__/
-*.pyc
-_run_*.txt
-abrakadabra/_static_check/
-abrakadabra/addword*.txt
-abrakadabra/*.txt
-abrakadabra/data/*.bmp
-abrakadabra/data/*.png
-abrakadabra/data/tray_*.png
-*.log
