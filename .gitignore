@@ -78,9 +78,6 @@ temp_icons/
 @AutomationLog.txt
 
 # Notes written by hand during debugging, not part of the product docs
-release_notes_0.1.5.md
-release_notes_0.1.6.md
-release_notes_0.1.8.md
 class_ab_2026-11-26.md
 otchet-analiz-zya-2026-11-21.md
 otchet-errtest-2026-11-24.md
