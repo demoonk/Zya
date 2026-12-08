@@ -10,6 +10,7 @@
 use crate::engine::Engine;
 use crate::layout::{
     is_ambiguous, is_boundary_trigger, is_cyrillic, is_latin, is_latin_boundary_letter, map_key,
+    ru_glyph_of,
 };
 
 #[derive(Debug, Clone)]
@@ -20,6 +21,10 @@ pub struct Sim {
     auto: bool,
     /// Текущий незакрытый токен.
     word: String,
+    /// Physical run of the current token, exactly as in `win::hook_proc`: digits
+    /// and code characters do not enter `word`, only letters and the ambiguous
+    /// keys. Break falls back to it when the word buffer is empty.
+    run: String,
     /// В токене уже появилась цифра или символ идентификатора.
     identifier: bool,
     /// Токен, закрытый последним: нужен правилам про «b» и пунктуацию.
@@ -51,6 +56,7 @@ fn is_code_char(c: char) -> bool {
             | '@'
             | '='
             | '*'
+            | '№'
             | '{'
             | '}'
             | '<'
@@ -70,6 +76,7 @@ impl Sim {
             russian: !english,
             auto: true,
             word: String::new(),
+            run: String::new(),
             identifier: false,
             prev: String::new(),
             out: String::new(),
@@ -93,6 +100,11 @@ impl Sim {
     /// раскладке) даёт при текущей раскладке.
     fn glyph(&self, key: char) -> char {
         if self.russian {
+            // Shift on the digit row: the key that types `$` in English gives
+            // `;` in Russian (L-49).
+            if let Some(ru) = ru_glyph_of(key) {
+                return ru;
+            }
             map_key(key).unwrap_or(key)
         } else {
             key
@@ -109,6 +121,10 @@ impl Sim {
         let latin_boundary = is_latin_boundary_letter(c) && self.word.chars().any(is_latin);
         if is_boundary_trigger(c) || latin_boundary {
             self.identifier = false;
+            if !self.run.is_empty() {
+                self.closed = Some((self.run.clone(), Some(c)));
+            }
+            self.run.clear();
             if self.word.is_empty() {
                 self.out.push(c);
                 return;
@@ -121,6 +137,7 @@ impl Sim {
         // Буквы и «двухзначные» ключи (б ю ж э х ъ) продолжают слово.
         if c.is_alphabetic() || is_ambiguous(c) {
             self.word.push(c);
+            self.run.push(c);
             self.out.push(c);
             return;
         }
@@ -128,6 +145,7 @@ impl Sim {
         // Дефис внутри слова не разделитель: "wi-fi" — одно слово.
         if c == '-' && !self.word.is_empty() {
             self.word.push('-');
+            self.run.push('-');
             self.out.push(c);
             return;
         }
@@ -139,17 +157,29 @@ impl Sim {
             if !self.word.is_empty() {
                 self.word.push(c);
             }
+            self.run.push(c);
             self.out.push(c);
             return;
         }
         if c.is_whitespace() {
             self.identifier = false;
+            if !self.run.is_empty() {
+                self.closed = Some((self.run.clone(), Some(c)));
+            }
+            self.run.clear();
         }
 
         if self.word.is_empty() {
+            if !c.is_whitespace() {
+                if !self.run.is_empty() {
+                    self.closed = Some((self.run.clone(), Some(c)));
+                }
+            }
+            self.run.clear();
             self.out.push(c);
             return;
         }
+        self.run.clear();
         let word = std::mem::take(&mut self.word);
         self.close_word(engine, &word, c);
     }
@@ -210,8 +240,13 @@ impl Sim {
     /// то же слово возвращает текст, который был до первого нажатия — дословно,
     /// без ещё одного прохода через зеркальную таблицу.
     pub fn press_break(&mut self, engine: &Engine) {
+        let token = if self.word.is_empty() {
+            self.run.clone()
+        } else {
+            self.word.clone()
+        };
         let Some(mv) = crate::layout::plan_manual_move(
-            &self.word,
+            &token,
             self.closed.clone(),
             &self.manual,
             &self.auto_fixed,
@@ -234,6 +269,7 @@ impl Sim {
         }
         self.russian = mv.russian_after;
         self.word.clear();
+        self.run.clear();
         self.closed = Some((mv.to.clone(), mv.boundary));
         self.prev = mv.to.clone();
         self.manual = mv.undo.clone();
@@ -255,6 +291,7 @@ impl Sim {
     #[allow(dead_code)]
     pub fn reset_buffer(&mut self) {
         self.word.clear();
+        self.run.clear();
         self.prev.clear();
         self.identifier = false;
         self.out.clear();
@@ -813,6 +850,76 @@ pub fn sim_test() -> anyhow::Result<()> {
         println!("OK  : цифры и пунктуация -> {:?}", sim.out);
     } else {
         println!("FAIL: {:?} -> {:?}", keys_of("6,1 дюйма"), sim.out);
+    }
+
+    // L-49: `Shift+4` при русской раскладке — это `;`, тот же ключ в английской
+    // даёт `$`. Break меняет и знак, и раскладку; второй Break возвращает исходное.
+    total += 1;
+    let mut sim = Sim::new(false);
+    sim.press_text(&engine, "100$ "); // физический ключ `$` в русской раскладке
+    let typed = sim.out.clone();
+    sim.press_break(&engine);
+    let flipped = sim.out.clone();
+    let en = sim.layout_is_russian();
+    sim.press_break(&engine);
+    if typed == "100; " && flipped == "100$ " && !en && sim.out == "100; " && sim.layout_is_russian() {
+        ok += 1;
+        println!("OK  : цифровой ряд: {typed:?} -> {flipped:?} -> {:?}", sim.out);
+    } else {
+        println!("FAIL: цифровой ряд: {typed:?} -> {flipped:?} -> {:?}", sim.out);
+    }
+
+    // Знак закрыл токен: "100?" при русской раскладке — это ключ Shift+7. Break
+    // меняет границу на `&` и раскладку на английскую.
+    total += 1;
+    let mut sim = Sim::new(false);
+    sim.press_text(&engine, "100?");
+    sim.press_break(&engine);
+    if sim.out == "100&" && !sim.layout_is_russian() {
+        ok += 1;
+        println!("OK  : граница цифрового ряда: \"100?\" -> {:?}", sim.out);
+    } else {
+        println!("FAIL: граница цифрового ряда: \"100?\" -> {:?} log={:?}", sim.out, sim.log);
+    }
+
+    // Знак внутри токен: ключ Shift+3 в русской раскладке — это `№`, Break даёт `#`.
+    total += 1;
+    let mut sim = Sim::new(false);
+    sim.press_text(&engine, "12^30"); // Shift+6 в русской раскладке = `:`
+    sim.press_break(&engine);
+    if sim.out == "12^30" && !sim.layout_is_russian() {
+        ok += 1;
+        println!("OK  : знак внутри числа: \"12:30\" -> {:?}", sim.out);
+    } else {
+        println!("FAIL: знак внутри числа: \"12:30\" -> {:?} log={:?}", sim.out, sim.log);
+    }
+
+    // Русское предложение с `;` после буквы Break не трогает.
+    total += 1;
+    let mut sim = Sim::new(false);
+    sim.press_text(&engine, &keys_of("факт; "));
+    sim.press_break(&engine);
+    if sim.out == "afrn; " {
+        ok += 1;
+        println!("OK  : `;` в слове зеркалится как буква, а не как `$`");
+    } else {
+        println!("FAIL: `;` в слове: -> {:?} log={:?}", sim.out, sim.log);
+    }
+
+    // `@` — ключ Shift+2: в русской раскладке он даёт `"`. Break меняет знак,
+    // второй Break возвращает набранный.
+    total += 1;
+    let mut sim = Sim::new(false);
+    sim.press_text(&engine, "@100"); // физический ключ Shift+2
+    let typed = sim.out.clone();
+    sim.press_break(&engine);
+    let flipped = sim.out.clone();
+    sim.press_break(&engine);
+    if typed == "\"100" && flipped == "@100" && sim.out == "\"100" {
+        ok += 1;
+        println!("OK  : `@` с ключа Shift+2: {typed:?} -> {flipped:?} -> {:?}", sim.out);
+    } else {
+        println!("FAIL: `@` с ключа Shift+2: {typed:?} -> {flipped:?} -> {:?}", sim.out);
     }
 
     // Однобуквенные слова (min_len 3) не исправляются.

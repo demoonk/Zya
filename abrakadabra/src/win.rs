@@ -1900,8 +1900,12 @@ fn swap_last_token(a: &mut App) {
         caret_suspect_note(a);
         return;
     }
+    // L-49: a symbol-only run ("100:", "№") never reached the word buffer, so
+    // Break has nothing to work with unless the physical run is used as the
+    // fallback token.
+    let token = if a.word.is_empty() { a.run.clone() } else { a.word.clone() };
     let Some(mv) = crate::layout::plan_manual_move(
-        &a.word,
+        &token,
         a.closed.clone(),
         &a.manual_swap,
         &a.auto_record,
@@ -2776,6 +2780,7 @@ unsafe extern "system" fn hook_proc(code: i32, wparam: WPARAM, lparam: LPARAM) -
                     | '@'
                     | '='
                     | '*'
+                    | '№'
                     | '{'
                     | '}'
                     | '<'

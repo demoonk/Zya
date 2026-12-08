@@ -60,6 +60,57 @@ const SHIFTED_QWERTY_TO_RU: [(char, char); 6] = [
     ('~', 'Ё'),
 ];
 
+/// The shifted digit row. On the same physical key Shift produces a different
+/// symbol in the two layouts: `Shift+4` is `;` in Russian and `$` in English.
+/// Only five keys differ — `!` `%` `*` `(` `)` sit on the same symbols in both,
+/// and the shifted quote key (`"`/`Э`) is already in `mapping()`.
+///
+/// These pairs cannot go into `mapping()`: the character `;` also lives on the
+/// key that carries `ж`, so mirroring it by character would eat ordinary
+/// Russian punctuation. Break uses this table only for a token that has no
+/// letters at all.
+const DIGIT_ROW: [(char, char); 5] = [
+    ('"', '@'), // key 2
+    ('№', '#'), // key 3
+    (';', '$'), // key 4
+    (':', '^'), // key 6
+    ('?', '&'), // key 7
+];
+
+/// The symbol the same key would have produced in the other layout, or `None`
+/// when this character cannot come from the layout the user is typing in.
+pub fn digit_row_mirror(c: char, russian: bool) -> Option<char> {
+    DIGIT_ROW.iter().find_map(|&(ru, en)| {
+        if russian {
+            (c == ru).then_some(en)
+        } else {
+            (c == en).then_some(ru)
+        }
+    })
+}
+
+/// The character the key that types `english_symbol` gives in the Russian
+/// layout (`$` -> `;`), or `None` for keys that match in both layouts.
+pub fn ru_glyph_of(english_symbol: char) -> Option<char> {
+    digit_row_mirror(english_symbol, false)
+}
+
+/// Flip every digit-row symbol of a letter-free token to the other layout.
+pub fn mirror_symbols(token: &str, boundary: Option<char>, russian: bool) -> Option<(String, Option<char>)> {
+    if token.chars().any(|c| c.is_alphabetic()) {
+        return None;
+    }
+    let flipped: String = token
+        .chars()
+        .map(|c| digit_row_mirror(c, russian).unwrap_or(c))
+        .collect();
+    let flipped_boundary = boundary.map(|b| digit_row_mirror(b, russian).unwrap_or(b));
+    if flipped == token && flipped_boundary == boundary {
+        return None;
+    }
+    Some((flipped, flipped_boundary))
+}
+
 fn mapping() -> &'static HashMap<char, char> {
     static MAP: std::sync::OnceLock<HashMap<char, char>> = std::sync::OnceLock::new();
     MAP.get_or_init(|| {
@@ -313,6 +364,24 @@ pub fn plan_manual_move(
         _ => (token.clone(), russian),
     };
 
+    // L-49: the digit row. `Shift+4` types `;` in the Russian layout and `$` in
+    // the English one, and the same is true for `?`/`&`, `"`/`@`, `:`/`^`,
+    // `№`/`#`. A token without letters has nothing else to mirror, so Break
+    // flips those symbols to the other layout. Ordinary sentence punctuation
+    // always sits in a token that has letters, and is left alone.
+    if let Some((flipped, flipped_boundary)) = mirror_symbols(&token, boundary, russian) {
+        return Some(ManualMove {
+            // The undo record carries the boundary as it will be on screen after
+            // the flip, so the second press can match the token it recorded.
+            undo: Some((before, flipped.clone(), flipped_boundary, russian_before)),
+            from: token,
+            to: flipped,
+            boundary: flipped_boundary,
+            russian_after: !russian,
+            why: "вручную: знаки цифрового ряда",
+        });
+    }
+
     if smart && !mirror_ok && !ending_is_letter(&token) {
         // Longest run first: in "фактбю" the tail is `,.` (the user pressed the
         // comma and the dot), not just the last `ю`. Trying the shortest run first
@@ -513,6 +582,115 @@ mod tests {
         assert_eq!(second.to, "привет", "the undo must be the original text");
         assert!(second.russian_after, "the layout goes back too");
         assert!(second.undo.is_none(), "the undo is spent after one press");
+    }
+
+    /// L-49: `Shift+4` is `;` in the Russian layout and `$` in the English one,
+    /// so Break on a token that has no letters flips the whole digit row:
+    /// `;`→`$`, `?`→`&`, `"`→`@`, `:`→`^`, `№`→`#`.
+    #[test]
+    fn break_flips_the_digit_row_symbols() {
+        for (typed, wanted) in [(';', "$"), ('?', "&"), ('"', "@"), (':', "^"), ('№', "#")] {
+            let mv = plan_manual_move(
+                &typed.to_string(),
+                None,
+                &None,
+                &None,
+                true,
+                true,
+                &believable,
+                &ending_is_letter,
+            )
+            .unwrap_or_else(|| panic!("Break must flip {typed:?}"));
+            assert_eq!(mv.to, wanted, "{typed:?} typed in Russian");
+            assert!(!mv.russian_after, "the layout goes English with it");
+        }
+        // The other direction: the symbols that do not exist in the Russian
+        // layout at all.
+        let mv = plan_manual_move(
+            "$100",
+            None,
+            &None,
+            &None,
+            false,
+            true,
+            &believable,
+            &ending_is_letter,
+        )
+        .expect("Break flips the dollar sign back");
+        assert_eq!(mv.to, ";100");
+        assert!(mv.russian_after);
+    }
+
+    #[test]
+    fn a_boundary_symbol_flips_with_the_token() {
+        // "100?" closes the buffer, so `?` is the boundary rather than the token.
+        let mv = plan_manual_move(
+            "",
+            Some(("100".to_string(), Some('?'))),
+            &None,
+            &None,
+            true,
+            true,
+            &believable,
+            &ending_is_letter,
+        )
+        .expect("the boundary symbol belongs to the same key");
+        assert_eq!(mv.from, "100");
+        assert_eq!(mv.to, "100");
+        assert_eq!(mv.boundary, Some('&'));
+    }
+
+    #[test]
+    fn the_digit_row_flip_toggles_back_on_the_second_press() {
+        let first = plan_manual_move("100;", None, &None, &None, true, true, &believable, &ending_is_letter)
+            .expect("first press");
+        assert_eq!(first.to, "100$");
+        let second = plan_manual_move(
+            "100$",
+            None,
+            &first.undo,
+            &None,
+            first.russian_after,
+            true,
+            &believable,
+            &ending_is_letter,
+        )
+        .expect("second press is the undo");
+        assert_eq!(second.to, "100;");
+        assert!(second.russian_after);
+        // With "умная отмена" off the classic toggle still works.
+        let plain = plan_manual_move(
+            "100$",
+            None,
+            &None,
+            &None,
+            false,
+            false,
+            &believable,
+            &ending_is_letter,
+        )
+        .expect("the plain mirror is its own inverse");
+        assert_eq!(plain.to, "100;");
+    }
+
+    #[test]
+    fn sentence_punctuation_is_never_flipped() {
+        // "привет;" has letters, so Break mirrors the letters and keeps the
+        // semicolon: the digit-row rule does not touch a token that is a word.
+        let mv = plan_manual_move("привет;", None, &None, &None, true, true, &believable, &ending_is_letter)
+            .expect("the letters are mirrored");
+        assert_eq!(mv.to, "ghbdtn;");
+        // A sign glued inside a Latin word is still the letter under it.
+        assert_eq!(mirror_token("lf;t"), "даже");
+    }
+
+    #[test]
+    fn the_keys_that_match_in_both_layouts_are_left_alone() {
+        for c in ['!', '%', '*', '(', ')'] {
+            assert!(digit_row_mirror(c, true).is_none(), "{c} sits on the same key");
+            assert!(digit_row_mirror(c, false).is_none(), "{c} sits on the same key");
+        }
+        assert_eq!(mirror_token("100!"), "100!");
     }
 
     #[test]
