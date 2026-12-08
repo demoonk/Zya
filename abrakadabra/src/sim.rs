@@ -37,9 +37,10 @@ pub struct Sim {
     /// Токен, закрытый последним, вместе с клавишей-границей: на него работает
     /// жест Break.
     closed: Option<(String, Option<char>)>,
-    /// Последнее ручное переключение: (до, после, граница, раскладка до). Второй
-    /// Break возвращает текст дословно, без нового зеркального прохода.
-    manual: Option<(String, String, Option<char>, bool)>,
+    /// Последнее ручное переключение: запись трёхшагового цикла Break (набранное,
+    /// умное зеркало, граница, раскладки, шаг). Второй Break возвращает текст
+    /// дословно, без нового зеркального прохода.
+    manual: Option<crate::layout::ManualCycle>,
     /// L-45: последнее автоисправление: (что пользователь набрал, что получилось,
     /// граница, раскладка до). Второй Break возвращает набранный текст, а не
     /// исправленный.
@@ -136,6 +137,10 @@ impl Sim {
 
         // Буквы и «двухзначные» ключи (б ю ж э х ъ) продолжают слово.
         if c.is_alphabetic() || is_ambiguous(c) {
+            // L-51: новая клавиша гасит запись цикла Break — следующий Break
+            // должен работать со свежим токеном, даже если текст совпал со
+            // старым.
+            self.manual = None;
             self.word.push(c);
             self.run.push(c);
             self.out.push(c);
@@ -144,6 +149,7 @@ impl Sim {
 
         // Дефис внутри слова не разделитель: "wi-fi" — одно слово.
         if c == '-' && !self.word.is_empty() {
+            self.manual = None;
             self.word.push('-');
             self.run.push('-');
             self.out.push(c);
@@ -154,6 +160,7 @@ impl Sim {
         // пробелом или настоящей пунктуацией.
         if !c.is_whitespace() && (c.is_ascii_digit() || is_code_char(c)) {
             self.identifier = true;
+            self.manual = None;
             if !self.word.is_empty() {
                 self.word.push(c);
             }
@@ -939,6 +946,40 @@ pub fn sim_test() -> anyhow::Result<()> {
         println!(
             "FAIL: бег знаковых клавиш: {typed:?} -> {flipped:?} -> {:?}",
             sim.out
+        );
+    }
+
+    // L-51: цикл Break из трёх нажатий и его защита от протечки. Умное зеркало
+    // -> возврат набранного -> полное зеркало -> снова умное. И: если тот же
+    // текст набран заново, первый Break на нём — свежий, а не старый шаг цикла.
+    total += 1;
+    let mut sim = Sim::new(true);
+    sim.press_text(&engine, ";e;;e ");
+    sim.press_break(&engine);
+    let smart1 = sim.out.clone();
+    sim.press_break(&engine);
+    let back = sim.out.clone();
+    sim.press_break(&engine);
+    let full = sim.out.clone();
+    sim.press_break(&engine);
+    let smart2 = sim.out.clone();
+    // Тот же токен набран заново: запись цикла должна была погаснуть.
+    sim.press_text(&engine, ";e;;e ");
+    sim.press_break(&engine);
+    let fresh = sim.out.clone();
+    if smart1 == "жужжу "
+        && back == ";e;;e "
+        && full == "жужжу "
+        && smart2 == ";e;;e "
+        && fresh == ";e;;e жужжу "
+    {
+        ok += 1;
+        println!(
+            "OK  : цикл Break: {smart1:?} -> {back:?} -> {full:?} -> {smart2:?}; повтор: {fresh:?}"
+        );
+    } else {
+        println!(
+            "FAIL: цикл Break: {smart1:?} -> {back:?} -> {full:?} -> {smart2:?}; повтор: {fresh:?}"
         );
     }
 

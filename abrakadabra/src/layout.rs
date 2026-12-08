@@ -211,9 +211,45 @@ pub struct ManualMove {
     pub boundary: Option<char>,
     /// Whether the keyboard should be in the Russian layout afterwards.
     pub russian_after: bool,
-    /// Recorded so the next press gives the text back. `None` for an undo press.
-    pub undo: Option<(String, String, Option<char>, bool)>,
+    /// The cycle record the next press reads. `None` would end the cycle.
+    pub undo: Option<ManualCycle>,
     pub why: &'static str,
+}
+
+/// Which press of the three-press Break cycle just happened. The cycle runs
+/// smart mirror -> give the text back -> full mirror -> smart mirror -> ...
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum CycleStep {
+    /// The screen shows the smart mirror; the next press gives the text back.
+    Smart,
+    /// The screen shows the original text; the next press makes the full mirror.
+    Original,
+    /// The screen shows the full mirror; the next press makes the smart mirror.
+    Full,
+}
+
+/// The record the Break cycle reads: the text the user typed (`original`), what
+/// the smart press produced (`smart`), the boundary and the layout of each
+/// state, and the step that just happened. The full mirror is not stored — it
+/// is `map_word(original)`, computed on the press that needs it.
+///
+/// The record only bridges *consecutive* Break presses: the moment the user
+/// types another key, the tracking code drops it, so a later token that merely
+/// repeats the old text gets a fresh press instead of a stale cycle step.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ManualCycle {
+    /// The text the "give it back" press restores (the user's own input).
+    pub original: String,
+    /// What the smart press produced.
+    pub smart: String,
+    /// The separator that closes the token; the same one every press re-injects.
+    pub boundary: Option<char>,
+    /// Layout before the first press.
+    pub russian_before: bool,
+    /// Layout the smart press sets.
+    pub russian_smart: bool,
+    /// The press that just happened; the next one is the following step.
+    pub step: CycleStep,
 }
 
 /// The last letter of a Cyrillic token sits on a punctuation key: `,`->`б`,
@@ -308,20 +344,24 @@ pub fn mirror_token(token: &str) -> String {
     out
 }
 
-/// Break is a toggle. The first press mirrors the last token; a second press on
-/// the *same* token hands back the text that was there before the first press,
-/// taken verbatim from the record. Mirroring it again is the dangerous part: a
-/// token the automatic layer has already half-corrected ("факт,." -> "фактб;")
-/// loses or gains a character on every pass.
+/// Break is a three-press cycle on the same token. The first press mirrors it
+/// the smart way; the second gives the text back verbatim; the third mirrors the
+/// whole input the dumb way — every character through the layout, signs and all
+/// (`,` -> `б`, `.` -> `ю`, `;` -> `ж`). The fourth press starts the cycle again
+/// with the smart mirror. Mirroring it again is the dangerous part: a token the
+/// automatic layer has already half-corrected ("факт,." -> "фактб;") loses or
+/// gains a character on every pass, so the "give it back" press takes the text
+/// from the record, not from the engine.
 ///
 /// L-45: `auto` is the last token the automatic layer rewrote, as
 /// (text the user actually typed, text after the fix, boundary, layout before).
-/// When Break is pressed on such a token, the text the second press gives back is
-/// the original input, not the corrected form the automatic layer produced.
+/// When Break is pressed on such a token, the text the "give it back" press
+/// hands out is the original input, not the corrected form the automatic layer
+/// produced.
 pub fn plan_manual_move(
     word: &str,
     closed: Option<(String, Option<char>)>,
-    manual: &Option<(String, String, Option<char>, bool)>,
+    manual: &Option<ManualCycle>,
     auto: &Option<(String, String, Option<char>, bool)>,
     russian: bool,
     smart: bool,
@@ -336,20 +376,13 @@ pub fn plan_manual_move(
         return None;
     };
 
-    // "Умная отмена" on: the second press on the same token writes back the text
-    // recorded by the first one, verbatim. With it off the token is mirrored
-    // again, which is its own inverse in the classic scheme.
+    // "Умная отмена" on: the presses cycle smart -> original -> full -> ...
+    // reading the recorded text back verbatim. With it off the token is
+    // mirrored again, which is its own inverse in the classic scheme.
     if smart {
-        if let Some((before, after, b, russian_before)) = manual.clone() {
-            if token == after && boundary == b {
-                return Some(ManualMove {
-                    from: after,
-                    to: before,
-                    boundary: b,
-                    russian_after: russian_before,
-                    undo: None,
-                    why: "вручную: Break ещё раз — возврат последнего слова",
-                });
+        if let Some(c) = manual.clone() {
+            if let Some(mv) = cycle_move(c, &token, boundary) {
+                return Some(mv);
             }
         }
     }
@@ -360,11 +393,11 @@ pub fn plan_manual_move(
     // and came out as `б` `ю` `ж`.
     let mirrored = mirror_token(&token);
     let mirror_ok = mirrored != token && believable(&mirrored);
-    // What the second press has to give back. Normally the token as it stands;
-    // when the automatic layer changed it a moment ago, the user's own input —
-    // but only if that input was a real word. "Китаю" -> "Кита." is a mistake
-    // worth undoing; "фактбю" -> "факт,." was a correct fix, and giving back the
-    // typed garbage would only re-import the typo. The same holds for
+    // What the "give it back" press has to hand out. Normally the token as it
+    // stands; when the automatic layer changed it a moment ago, the user's own
+    // input — but only if that input was a real word. "Китаю" -> "Кита." is a
+    // mistake worth undoing; "фактбю" -> "факт,." was a correct fix, and giving
+    // back the typed garbage would only re-import the typo. The same holds for
     // "моделированиию" -> "моделировании.": the eaten `ю` is the dot key, not an
     // ending, so the second press stays the classic mirror. If the automatic fix
     // was itself just a mirror, the original and the mirror are the same text,
@@ -389,8 +422,15 @@ pub fn plan_manual_move(
     if let Some((flipped, flipped_boundary)) = mirror_symbols(&token, boundary, russian) {
         return Some(ManualMove {
             // The undo record carries the boundary as it will be on screen after
-            // the flip, so the second press can match the token it recorded.
-            undo: Some((before, flipped.clone(), flipped_boundary, russian_before)),
+            // the flip, so the next press can match the token it recorded.
+            undo: Some(ManualCycle {
+                original: before.clone(),
+                smart: flipped.clone(),
+                boundary: flipped_boundary,
+                russian_before,
+                russian_smart: !russian,
+                step: CycleStep::Smart,
+            }),
             from: token,
             to: flipped,
             boundary: flipped_boundary,
@@ -407,7 +447,14 @@ pub fn plan_manual_move(
             if believable(&stem) {
                 let to = format!("{stem}{signs}");
                 return Some(ManualMove {
-                    undo: Some((before.clone(), to.clone(), boundary, russian_before)),
+                    undo: Some(ManualCycle {
+                        original: before.clone(),
+                        smart: to.clone(),
+                        boundary,
+                        russian_before,
+                        russian_smart: true,
+                        step: CycleStep::Smart,
+                    }),
                     from: token,
                     to,
                     boundary,
@@ -421,7 +468,14 @@ pub fn plan_manual_move(
     if mirrored != token {
         let russian_after = mirrored.chars().any(is_cyrillic);
         return Some(ManualMove {
-            undo: Some((before, mirrored.clone(), boundary, russian_before)),
+            undo: Some(ManualCycle {
+                original: before.clone(),
+                smart: mirrored.clone(),
+                boundary,
+                russian_before,
+                russian_smart: russian_after,
+                step: CycleStep::Smart,
+            }),
             from: token,
             to: mirrored,
             boundary,
@@ -429,7 +483,92 @@ pub fn plan_manual_move(
             why: "вручную: смена раскладки последнего слова",
         });
     }
+
+    // L-51: the smart mirror found nothing to change, but the dumb one would
+    // (":" -> "Ж", "$" -> ";" and the like). Arm the cycle anyway: the first
+    // two presses leave the text exactly as it is, the third converts the whole
+    // token character by character. Without this the cycle would never start on
+    // a token the smart press cannot touch.
+    if smart {
+        let full = map_word(&token);
+        if full != token {
+            return Some(ManualMove {
+                from: token.clone(),
+                to: token.clone(),
+                boundary,
+                russian_after: russian,
+                undo: Some(ManualCycle {
+                    original: token.clone(),
+                    smart: token,
+                    boundary,
+                    russian_before: russian,
+                    russian_smart: russian,
+                    step: CycleStep::Smart,
+                }),
+                why: "вручную: подготовка цикла Break",
+            });
+        }
+    }
     None
+}
+
+/// One step of the three-press Break cycle, or `None` when the token on screen
+/// is not the one the record describes (the user typed on, moved, or the cycle
+/// does not apply). The full mirror is `map_word(original)` — every character
+/// through the layout, signs included: `,` -> `б`, `.` -> `ю`, `;` -> `ж`.
+fn cycle_move(c: ManualCycle, token: &str, boundary: Option<char>) -> Option<ManualMove> {
+    if boundary != c.boundary {
+        return None;
+    }
+    let full = map_word(&c.original);
+    match c.step {
+        // The screen shows the smart mirror: give the typed text back.
+        CycleStep::Smart if token == c.smart => Some(ManualMove {
+            from: c.smart.clone(),
+            to: c.original.clone(),
+            boundary: c.boundary,
+            russian_after: c.russian_before,
+            undo: Some(ManualCycle {
+                step: CycleStep::Original,
+                ..c
+            }),
+            why: "вручную: второй Break — возврат последнего слова",
+        }),
+        // The screen shows the original: mirror the whole input, signs and all.
+        // A full mirror that changes nothing is not a move; the cycle waits.
+        CycleStep::Original if token == c.original && full != c.original => {
+            // When the dumb mirror lands on the same text as the smart one, the
+            // full state is the smart state: the step after it is Smart, so the
+            // cycle turns on without a dead press.
+            let next = if full == c.smart {
+                CycleStep::Smart
+            } else {
+                CycleStep::Full
+            };
+            Some(ManualMove {
+                from: c.original.clone(),
+                to: full.clone(),
+                boundary: c.boundary,
+                russian_after: full.chars().any(is_cyrillic),
+                undo: Some(ManualCycle { step: next, ..c }),
+                why: "вручную: третий Break — полное зеркало ввода",
+            })
+        }
+        // The screen shows the full mirror: smart mirror again, the cycle starts
+        // over.
+        CycleStep::Full if token == full => Some(ManualMove {
+            from: full,
+            to: c.smart.clone(),
+            boundary: c.boundary,
+            russian_after: c.russian_smart,
+            undo: Some(ManualCycle {
+                step: CycleStep::Smart,
+                ..c
+            }),
+            why: "вручную: умное зеркало по кругу",
+        }),
+        _ => None,
+    }
 }
 
 /// `б` and `ю` live on the `,` and `.` keys: after a Latin word they close it.
@@ -594,6 +733,100 @@ mod tests {
         assert!(!second.russian_after);
     }
 
+    /// L-51: the three-press cycle. The first press mirrors the token the smart
+    /// way (the trailing comma stays a comma); the second gives the typed text
+    /// back; the third mirrors the whole input the dumb way — every character
+    /// through the layout, the comma and all (`,` -> `б`); the fourth starts the
+    /// cycle again with the smart mirror.
+    #[test]
+    fn break_cycles_smart_original_full() {
+        let typed = "ghbdtn,";
+        // First press: smart mirror keeps the trailing comma a comma.
+        let first = plan_manual_move(
+            typed, None, &None, &None, false, true, &believable, &ending_is_letter,
+        )
+        .expect("the first press mirrors");
+        assert_eq!(first.to, "привет,");
+        assert!(first.russian_after);
+        // Second press: the typed text comes back.
+        let second = plan_manual_move(
+            "привет,", None, &first.undo, &None, first.russian_after, true, &believable, &ending_is_letter,
+        )
+        .expect("the second press gives it back");
+        assert_eq!(second.to, typed);
+        assert!(!second.russian_after);
+        // Third press: the full mirror — the comma becomes `б` like any other key.
+        let third = plan_manual_move(
+            typed, None, &second.undo, &None, second.russian_after, true, &believable, &ending_is_letter,
+        )
+        .expect("the third press mirrors everything");
+        assert_eq!(third.to, "приветб");
+        assert!(third.russian_after);
+        // Fourth press: the smart mirror again, the cycle starts over.
+        let fourth = plan_manual_move(
+            "приветб", None, &third.undo, &None, third.russian_after, true, &believable, &ending_is_letter,
+        )
+        .expect("the fourth press is the smart mirror again");
+        assert_eq!(fourth.to, "привет,");
+        // And the fifth gives the typed text back once more.
+        let fifth = plan_manual_move(
+            "привет,", None, &fourth.undo, &None, fourth.russian_after, true, &believable, &ending_is_letter,
+        )
+        .expect("the cycle repeats");
+        assert_eq!(fifth.to, typed);
+    }
+
+    /// For a plain word the full mirror is the same as the smart mirror (there
+    /// are no signs to differ on), so the third press shows the mirror again
+    /// rather than a new spelling. The cycle still turns; it just has nothing
+    /// new to show between the smart and the full step.
+    #[test]
+    fn the_full_mirror_of_a_plain_word_matches_the_smart_one() {
+        let typed = "привет";
+        let first = plan_manual_move(
+            typed, None, &None, &None, true, true, &believable, &ending_is_letter,
+        )
+        .expect("the first press mirrors");
+        assert_eq!(first.to, "ghbdtn");
+        let second = plan_manual_move(
+            "ghbdtn", None, &first.undo, &None, first.russian_after, true, &believable, &ending_is_letter,
+        )
+        .expect("the second press gives it back");
+        assert_eq!(second.to, typed);
+        // The full mirror of "привет" is "ghbdtn" too, so the third press shows
+        // the mirror again rather than a new spelling.
+        let third = plan_manual_move(
+            typed, None, &second.undo, &None, second.russian_after, true, &believable, &ending_is_letter,
+        )
+        .expect("the third press mirrors");
+        assert_eq!(third.to, "ghbdtn");
+        assert_eq!(third.from, typed);
+    }
+
+    /// L-51: a token the smart mirror cannot touch still opens the cycle: the
+    /// first two presses leave it exactly as it is, the third converts every
+    /// character through the layout ("10.5" -> "10ю5").
+    #[test]
+    fn the_cycle_starts_even_when_the_smart_mirror_has_nothing_to_do() {
+        let first = plan_manual_move(
+            "10.5", None, &None, &None, true, true, &believable, &ending_is_letter,
+        )
+        .expect("the cycle arms");
+        assert_eq!(first.from, "10.5");
+        assert_eq!(first.to, "10.5", "the arming press changes nothing");
+        let second = plan_manual_move(
+            "10.5", None, &first.undo, &None, true, true, &believable, &ending_is_letter,
+        )
+        .expect("the second press still turns the cycle");
+        assert_eq!(second.to, "10.5", "and gives the text back as it was");
+        let third = plan_manual_move(
+            "10.5", None, &second.undo, &None, true, true, &believable, &ending_is_letter,
+        )
+        .expect("the third press converts");
+        assert_eq!(third.to, "10ю5", "every character through the layout");
+        assert!(third.russian_after);
+    }
+
     #[test]
     fn script_detection() {
         assert_eq!(script_of("руддщ"), Some(Script::Cyrillic));
@@ -649,7 +882,9 @@ mod tests {
         .expect("the second Break is an undo");
         assert_eq!(second.to, "привет", "the undo must be the original text");
         assert!(second.russian_after, "the layout goes back too");
-        assert!(second.undo.is_none(), "the undo is spent after one press");
+        // The cycle is not spent: the record stays for the third press, the full
+        // mirror of the original input.
+        assert_eq!(second.undo.as_ref().map(|c| c.step), Some(CycleStep::Original));
     }
 
     /// L-49: `Shift+4` is `;` in the Russian layout and `$` in the English one,
@@ -766,7 +1001,14 @@ mod tests {
         // The automatic layer had already changed "фактбю" into "факт,."; Break
         // mirrored that into "afrtбю". The second Break must put back "факт,."
         // exactly as it was — the record, not a fresh pass over the mapping.
-        let manual = Some(("факт,.".to_string(), "afrtбю".to_string(), None, true));
+        let manual = Some(ManualCycle {
+            original: "факт,.".to_string(),
+            smart: "afrtбю".to_string(),
+            boundary: None,
+            russian_before: true,
+            russian_smart: false,
+            step: CycleStep::Smart,
+        });
         let mv = plan_manual_move(
             "",
             Some(("afrtбю".to_string(), None)),
@@ -816,12 +1058,20 @@ mod tests {
         .expect("the second press is an undo");
         assert_eq!(second.to, "Китаю", "the undo is the original input");
         assert!(second.russian_after, "the layout goes back with the word");
-        assert!(second.undo.is_none(), "the record is spent after one press");
+        // The cycle continues: the record is kept for the third press.
+        assert_eq!(second.undo.as_ref().map(|c| c.step), Some(CycleStep::Original));
     }
 
     #[test]
     fn the_undo_only_applies_to_the_token_it_was_recorded_for() {
-        let manual = Some(("привет".to_string(), "ghbdtn".to_string(), None, true));
+        let manual = Some(ManualCycle {
+            original: "привет".to_string(),
+            smart: "ghbdtn".to_string(),
+            boundary: None,
+            russian_before: true,
+            russian_smart: false,
+            step: CycleStep::Smart,
+        });
         // The user carried on typing: Break now works on the new token.
         let mv = plan_manual_move("yjkyf", None, &manual,
  &None,  false, true, &believable,
@@ -1034,8 +1284,15 @@ mod tests {
 
         // A record left by an earlier smart press must not resurrect the old text
         // while the smart mode is off: the mirror of "ghbdtn" is "привет" anyway,
-        // and the undo field of a classic move is empty.
-        let stale = Some(("факт,.".to_string(), "afrtбю".to_string(), None, true));
+        // and the cycle is not read with smart undo off.
+        let stale = Some(ManualCycle {
+            original: "факт,.".to_string(),
+            smart: "afrtбю".to_string(),
+            boundary: None,
+            russian_before: true,
+            russian_smart: false,
+            step: CycleStep::Smart,
+        });
         let second = plan_manual_move(
             "",
             Some((first.to.clone(), Some(' '))),

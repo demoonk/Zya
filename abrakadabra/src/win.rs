@@ -415,11 +415,12 @@ pub struct App {
     /// guard: if a token is flipped back to exactly what it was a moment ago,
     /// the layout tracking (or a competing hook) is fighting itself.
     recent_flips: Vec<(String, String, std::time::Instant)>,
-    /// The last manual Break swap: (text before, text after, boundary key, layout
-    /// before). Pressing Break a second time by mistake has to hand back the
+    /// The last manual Break swap, as the three-press cycle reads it: the typed
+    /// text, the smart mirror, the boundary, the layouts, and the step that just
+    /// happened. Pressing Break a second time by mistake has to hand back the
     /// text exactly as it was — re-mirroring it through the engine can turn a
     /// half-corrected token into something else.
-    manual_swap: Option<(String, String, Option<char>, bool)>,
+    manual_swap: Option<crate::layout::ManualCycle>,
     /// L-45: the last token the automatic layer rewrote, recorded as
     /// (text as the user typed it, text after the fix, boundary key, layout
     /// before the fix). Break's second press gives back the *typed* text, not
@@ -1916,6 +1917,17 @@ fn swap_last_token(a: &mut App) {
     ) else {
         return;
     };
+    if mv.from == mv.to {
+        // L-51: an arming press — the text stays exactly as it is, the cycle
+        // record is the point. Retyping the same characters would only flicker
+        // the document, so keep the text and the layout and store the step.
+        a.word.clear();
+        a.run.clear();
+        a.closed = Some((mv.to.clone(), mv.boundary));
+        a.prev_word = mv.to.clone();
+        a.manual_swap = mv.undo;
+        return;
+    }
     let lang_after = if mv.russian_after { RU_LANGID } else { EN_LANGID };
     let delete = mv.from.chars().count() + mv.boundary.map_or(0, |_| 1);
     let need_flip = a.lang != lang_after;
@@ -2718,6 +2730,11 @@ unsafe extern "system" fn hook_proc(code: i32, wparam: WPARAM, lparam: LPARAM) -
         }
         return CallNextHookEx(None, code, wparam, lparam);
     } else if c == '-' {
+        // L-51: a fresh key invalidates the Break cycle record — the next Break
+        // must work on the fresh token even when its text repeats an older one.
+        // Events we injected ourselves never reach here (the hook ignores them
+        // by tag), so Break's own rewrite does not erase the record it sets.
+        a.manual_swap = None;
         a.run.push('-');
     } else if c.is_alphanumeric()
         || crate::layout::is_ambiguous(c)
@@ -2742,6 +2759,7 @@ unsafe extern "system" fn hook_proc(code: i32, wparam: WPARAM, lparam: LPARAM) -
                 | '`'
         )
     {
+        a.manual_swap = None;
         a.run.push(c);
     } else {
         if !a.run.is_empty() {
