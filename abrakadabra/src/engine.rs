@@ -913,22 +913,37 @@ impl Engine {
         // word and is the letter `ж`, while the final `,` really is a comma:
         // "продолжи,", not "продолжиб". Brackets and quotes never mean
         // punctuation in Russian text, so they always mirror to their letter.
+        // L-50: a run of sign keys is judged as a whole — in "e;;e" both `;`
+        // are `ж`, because the first one is followed by the second, not by a
+        // space. Only a run whose next character is not a letter stays.
         let chars: Vec<char> = token.chars().collect();
-        let keep: String = chars
-            .iter()
-            .enumerate()
-            .map(|(i, &c)| {
-                if c.is_alphabetic() {
-                    return map_key(c).unwrap_or(c);
+        let sign = |c: char| matches!(c, ',' | '.' | ';' | ':');
+        let mut keep = String::with_capacity(token.len());
+        let mut i = 0;
+        while i < chars.len() {
+            let c = chars[i];
+            if c.is_alphabetic() {
+                keep.push(map_key(c).unwrap_or(c));
+                i += 1;
+                continue;
+            }
+            if sign(c) {
+                let mut j = i;
+                while j < chars.len() && sign(chars[j]) {
+                    j += 1;
                 }
-                if matches!(c, ',' | '.' | ';' | ':')
-                    && !chars[i + 1..].first().is_some_and(|n| n.is_alphabetic())
-                {
-                    return c;
+                let punct = !chars.get(j).is_some_and(|n| n.is_alphabetic());
+                for &k in &chars[i..j] {
+                    keep.push(if punct { k } else { map_key(k).unwrap_or(k) });
                 }
-                map_key(c).unwrap_or(c)
-            })
-            .collect();
+                i = j;
+                continue;
+            }
+            // Brackets and quotes are never punctuation in Russian text: they
+            // always mirror to their letter, as before L-50.
+            keep.push(map_key(c).unwrap_or(c));
+            i += 1;
+        }
         if full == token && keep == token {
             return None;
         }

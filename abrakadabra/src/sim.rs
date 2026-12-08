@@ -922,6 +922,26 @@ pub fn sim_test() -> anyhow::Result<()> {
         println!("FAIL: `@` с ключа Shift+2: {typed:?} -> {flipped:?} -> {:?}", sim.out);
     }
 
+    // L-50: ";e;;e" — «жужжу», набранное при раскладке всё ещё английской.
+    // Бег `;;` читается целиком: Break возвращает слово целиком, второй
+    // Break возвращает набранное.
+    total += 1;
+    let mut sim = Sim::new(true);
+    sim.press_text(&engine, ";e;;e ");
+    let typed = sim.out.clone();
+    sim.press_break(&engine);
+    let flipped = sim.out.clone();
+    sim.press_break(&engine);
+    if typed == ";e;;e " && flipped == "жужжу " && sim.out == ";e;;e " {
+        ok += 1;
+        println!("OK  : бег знаковых клавиш: {typed:?} -> {flipped:?} -> {:?}", sim.out);
+    } else {
+        println!(
+            "FAIL: бег знаковых клавиш: {typed:?} -> {flipped:?} -> {:?}",
+            sim.out
+        );
+    }
+
     // Однобуквенные слова (min_len 3) не исправляются.
     total += 1;
     let (got, _) = type_keys(&engine, "b ", true);

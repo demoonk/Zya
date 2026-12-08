@@ -271,24 +271,41 @@ pub fn mirror_token(token: &str) -> String {
     let chars: Vec<char> = token.chars().collect();
     // A mixed token ("Hello,мир") has no unambiguous layout, so its signs stay.
     let single_script = script_of(token).is_some();
-    token
-        .chars()
-        .enumerate()
-        .map(|(i, c)| {
-            if c.is_alphabetic() {
-                return map_key(c).unwrap_or(c);
+    // L-50: a run of sign keys is read as a whole. The old rule looked at the
+    // single character on the right, so in ";;e" the first `;` saw another `;`
+    // and stayed a sign, and ";e;;e" ("жужжу" typed with the layout still
+    // English) mirrored to "жу;жу". Now the whole run becomes letters when the
+    // first character after it is a Latin letter: ";;e" -> "жже", ";e;;e" ->
+    // "жужжу". A run at the end of the token, or one followed by a digit or a
+    // space, is real punctuation, as before.
+    let sign = |c: char| matches!(c, ',' | '.' | ';' | ':');
+    let mut out = String::with_capacity(token.len());
+    let mut i = 0;
+    while i < chars.len() {
+        let c = chars[i];
+        if c.is_alphabetic() {
+            out.push(map_key(c).unwrap_or(c));
+            i += 1;
+            continue;
+        }
+        // Only the keys that really carry a letter in Russian: `, . ; :`.
+        // Brackets and quotes stay signs.
+        if sign(c) && single_script {
+            let mut j = i;
+            while j < chars.len() && sign(chars[j]) {
+                j += 1;
             }
-            // Only the keys that really carry a letter in Russian: `, . ; :`.
-            // Brackets and quotes stay signs.
-            if matches!(c, ',' | '.' | ';' | ':')
-                && single_script
-                && chars.get(i + 1).is_some_and(|n| is_latin(*n))
-            {
-                return map_key(c).unwrap_or(c);
+            let letters = chars.get(j).is_some_and(|n| is_latin(*n));
+            for &k in &chars[i..j] {
+                out.push(if letters { map_key(k).unwrap_or(k) } else { k });
             }
-            c
-        })
-        .collect()
+            i = j;
+            continue;
+        }
+        out.push(c);
+        i += 1;
+    }
+    out
 }
 
 /// Break is a toggle. The first press mirrors the last token; a second press on
@@ -524,6 +541,57 @@ mod tests {
         assert_eq!(mirror_token("факт,но"), "afrn,yj");
         // A digit after the sign means a number, not a letter.
         assert_eq!(mirror_token("10.5"), "10.5");
+    }
+
+    /// L-50: a run of sign keys is read as a whole. The old rule looked at the
+    // single character on the right, so in ";e;;e" the middle `;` saw another
+    // `;` and stayed a sign, and "жужжу" typed with the layout still English
+    // mirrored to "жу;жу". Now the whole run becomes letters when the first
+    // character after it is a Latin letter.
+    #[test]
+    fn a_run_of_sign_keys_is_read_as_a_whole() {
+        assert_eq!(mirror_token(";e;;e"), "жужжу");
+        assert_eq!(mirror_token("e;;e"), "ужжу");
+        assert_eq!(mirror_token(";;e"), "жжу");
+        assert_eq!(mirror_token("ghjljk;;b"), "продолжжи");
+        // A run at the end of the token is real punctuation, as before.
+        assert_eq!(mirror_token("abc;;"), "фис;;");
+        assert_eq!(mirror_token("abc;;1"), "фис;;1");
+        // A run of different signs between letters mirrors key by key.
+        assert_eq!(mirror_token("lf;t,v"), "дажебм");
+    }
+
+    /// L-50 through Break: the token ";e;;e" ("жужжу" typed with the layout
+    // still English) must come out as the whole word, and the second press
+    /// gives the typed text back.
+    #[test]
+    fn break_mirrors_a_sign_run_to_the_other_layout() {
+        let first = plan_manual_move(
+            ";e;;e",
+            None,
+            &None,
+            &None,
+            false,
+            true,
+            &believable,
+            &ending_is_letter,
+        )
+        .expect("Break mirrors the sign run");
+        assert_eq!(first.to, "жужжу");
+        assert!(first.russian_after, "the layout goes Russian with it");
+        let second = plan_manual_move(
+            "жужжу",
+            None,
+            &first.undo,
+            &None,
+            first.russian_after,
+            true,
+            &believable,
+            &ending_is_letter,
+        )
+        .expect("the second press gives the text back");
+        assert_eq!(second.to, ";e;;e");
+        assert!(!second.russian_after);
     }
 
     #[test]
