@@ -6,12 +6,14 @@
 //   - creates config.json and diario.log if missing
 //   - removes old autostart entries and stops old switchers/old z.exe copies
 //   - starts zя.exe run headless
-//   - shows a success/error window
+//   - closes itself right after the new version is up; an error window appears
+//     only when the installation or the start failed
 //
 // The GitHub release asset must remain the ASCII file `z.exe`.
 #![windows_subsystem = "windows"]
 
 use std::io::Write;
+use std::os::windows::process::CommandExt;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::time::Duration;
@@ -23,7 +25,11 @@ use windows::Win32::System::Diagnostics::ToolHelp::{
 use windows::Win32::System::Threading::{
     GetCurrentProcessId, OpenProcess, TerminateProcess, PROCESS_TERMINATE,
 };
-use windows::Win32::UI::Shell::IsUserAnAdmin;
+
+// A GUI-subsystem process that spawns a console child (reg.exe) gets a fresh
+// console window for it unless CREATE_NO_WINDOW is set: every registry query
+// flashed a black window on the screen during installation.
+const CREATE_NO_WINDOW: u32 = 0x0800_0000;
 
 #[link(name = "user32")]
 extern "system" {
@@ -36,7 +42,6 @@ extern "system" {
 }
 
 const MB_ICONERROR: u32 = 0x0010;
-const MB_ICONINFORMATION: u32 = 0x0040;
 
 const APP: &[u8] = include_bytes!("z.bin");
 
@@ -103,6 +108,7 @@ fn config_wants_autostart(config: &str) -> bool {
 fn run_reg(args: &[&str]) -> bool {
     match Command::new("reg")
         .args(args)
+        .creation_flags(CREATE_NO_WINDOW)
         .stdout(Stdio::null())
         .stderr(Stdio::null())
         .status()
@@ -214,13 +220,6 @@ fn message(title: &str, text: &str, flags: u32) {
 fn main() -> std::io::Result<()> {
     let args: Vec<String> = std::env::args().skip(1).collect();
 
-    // zя does not need administrator rights: the keyboard hook and the tray icon
-    // work for the current user. Requiring them made the first launch fail on a
-    // fresh machine (the UAC prompt was dismissed), so the menu never appeared.
-    if !unsafe { IsUserAnAdmin() }.as_bool() {
-        eprintln!("z.exe: работаем без прав администратора (они не нужны)");
-    }
-
     let dir = app_data_dir();
 
     if let Err(e) = std::fs::create_dir_all(&dir) {
@@ -299,20 +298,19 @@ fn main() -> std::io::Result<()> {
 
     match cmd.spawn() {
         Ok(mut child) => {
+            // Give the new version a second to prove that it starts, then leave:
+            // the installer closes itself right after the new version is up.
+            // A success MessageBox would keep the installer alive until the
+            // user dismissed it, so success is only logged to startup.log.
             std::thread::sleep(Duration::from_secs(1));
-            match child.try_wait()? {
-                Some(status) if status.success() => {
-                    message(
-                        "Установлено",
-                        &format!(
-                            "zя установлен и запущен.\nФайл: {}\nПапка: {}",
-                            installed_path.display(),
-                            dir.display()
-                        ),
-                        MB_ICONINFORMATION,
+            match child.try_wait() {
+                Ok(Some(status)) if status.success() => {
+                    append_startup_log(
+                        &dir,
+                        "zя.exe завершился с успехом (короткая diagnostic-команда?)",
                     );
                 }
-                Some(status) => {
+                Ok(Some(status)) => {
                     message(
                         "Ошибка запуска zя",
                         &format!(
@@ -324,16 +322,11 @@ fn main() -> std::io::Result<()> {
                     );
                     std::process::exit(status.code().unwrap_or(1));
                 }
-                None => {
-                    message(
-                        "Установлено",
-                        &format!(
-                            "zя установлен и работает в фоне.\nФайл: {}\nПапка: {}",
-                            installed_path.display(),
-                            dir.display()
-                        ),
-                        MB_ICONINFORMATION,
-                    );
+                // Still running after the grace second: the normal resident
+                // case. If the status cannot be read either, the process is
+                // there - leave it be and close.
+                Ok(None) | Err(_) => {
+                    append_startup_log(&dir, "zя.exe запущен, установщик закрывается");
                 }
             }
         }
