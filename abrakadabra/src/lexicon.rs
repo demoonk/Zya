@@ -40,7 +40,7 @@ pub const RU_SHORT: &[&str] = &[
 /// Russian single-letter abbreviations that stay Cyrillic in technical text.
 pub const RU_ABBREV: &[&str] = &[
     "Гц", "МГц", "кГц", "Вт", "кВт", "МВт", "см", "мм", "кг", "км", "ч", "г", "с", "шт", "руб",
-    "дол", "ИИ", "ТЗ", "ЛК", "ПК", "ОС", "ЦП", "ГПУ", "КПК", "НМ", "УТ", "ДВС", "ЭУ",
+    "дол", "ИИ", "ТЗ", "ЛК", "ПК", "ОС", "ЦП", "ГПУ", "КПК", "НМ", "УТ", "ДВС", "ЭУ", "РФ",
 ];
 
 /// English function words and abbreviations of one to three letters. Anything
@@ -163,6 +163,17 @@ mod tests {
             assert!(w.chars().count() <= 3, "{w} is too long for the short list");
             assert!(is_cyrillic(w.chars().next().unwrap()), "{w} is not Cyrillic");
         }
+    }
+
+    #[test]
+    fn rf_and_gig_are_ru_words() {
+        let lex = Lexicon::with_extra(&[], &[]);
+        assert!(lex.is_ru("гиг"), "гиг is a Russian word (gig)");
+        assert!(lex.is_ru_abbrev("РФ"), "РФ is a Russian abbreviation");
+        assert!(lex.is_ru_abbrev("рф"), "abbreviations match case-insensitively");
+        // The key spelling of "гиг" is "ubu" — it must not be treated as
+        // English junk.
+        assert!(!lex.is_en("ubu"));
     }
 
     #[test]
