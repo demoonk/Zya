@@ -387,6 +387,18 @@ pub fn plan_manual_move(
         }
     }
 
+    // L-54: a one-letter token is never rewritten by Break. The mirror of a
+    // single key is a Russian one-letter word ("a" -> "ф", "f" -> "а"), and the
+    // same letter can equally be a real word of the layout in use, so the
+    // engine has no way to tell them apart. A one-character selection is the
+    // same story: the user picked exactly one symbol, and replacing it blindly
+    // is the "when one letter is selected, Break always replaces it" bug.
+    // Letters only: the digit-row symbols (";" -> "$") are a different rule
+    // and keep working on a single sign.
+    if token.chars().count() == 1 && token.chars().any(|c| c.is_alphabetic()) {
+        return None;
+    }
+
     // Two readings of the same token. The classic one: the whole token was
     // typed with the layout still in the other language. The smart one: only the
     // last key was wrong — `,` `.` `;` were pressed while the layout was Russian
@@ -1096,6 +1108,37 @@ mod tests {
             .is_none(),
             "digits have no other layout"
         );
+    }
+
+    /// L-54: a one-letter token is never rewritten. The mirror of a single key
+    /// ("a" -> "ф", "f" -> "а") looks like a Russian one-letter word, but the
+    /// letter can equally be a real word of the layout in use, so Break leaves
+    /// it alone. Two or more characters still mirror. Digit-row symbols are a
+    /// separate rule and still flip.
+    #[test]
+    fn a_single_letter_is_never_rewritten() {
+        for token in ["a", "f", "r", "b", "j", "ж", "и"] {
+            let mv = plan_manual_move(
+                token, None, &None, &None, true, true, &believable, &ending_is_letter,
+            );
+            assert!(
+                mv.is_none(),
+                "{token:?} is one letter; Break must not touch it (got {mv:?})"
+            );
+        }
+        // Digits have no other reading, so they stay as they are too.
+        for token in ["1", "5"] {
+            assert!(plan_manual_move(
+                token, None, &None, &None, true, true, &believable, &ending_is_letter,
+            )
+            .is_none());
+        }
+        // Two characters are still a token with a reading.
+        let two = plan_manual_move(
+            "ab", None, &None, &None, true, true, &believable, &ending_is_letter,
+        )
+        .expect("two characters still mirror");
+        assert_eq!(two.to, "фи");
     }
 
     /// Smart Break: "коронавирусаю" is not a word, "коронавируса" is, so only the

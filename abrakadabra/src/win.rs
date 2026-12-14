@@ -1457,6 +1457,9 @@ fn transform_selection(op: SelOp, selection: &str) -> String {
     match op {
         // L-46: the same sign rule as Break — a `,` `.` `;` `:` glued to a letter
         // is the Russian key under it, a sign with a space after it stays a sign.
+        // L-54: the selection path uses the same plan_manual_move guard as the
+        // token path, so a one-letter selection is left alone there; a selection
+        // of two or more characters still mirrors.
         SelOp::SwapLayout => crate::layout::mirror_token(selection),
         SelOp::Upper => selection.to_uppercase(),
         SelOp::Invert => swap_case(selection),
