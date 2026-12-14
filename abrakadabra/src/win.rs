@@ -3587,6 +3587,25 @@ mod tests {
         assert_eq!(transform_selection(SelOp::SwapLayout, "hello"), "руддщ");
     }
 
+    /// L-55: a selection of exactly one character is always replaced by its
+    /// mirror. The selection gesture has no smart cycle, so a single selected
+    /// letter is mirrored on every press — it never stays as it is.
+    #[test]
+    fn a_single_selected_character_is_always_mirrored() {
+        // Latin -> Cyrillic and back; the selection is never left alone.
+        assert_eq!(transform_selection(SelOp::SwapLayout, "a"), "ф");
+        assert_eq!(transform_selection(SelOp::SwapLayout, "ф"), "a");
+        assert_eq!(transform_selection(SelOp::SwapLayout, "b"), "и");
+        assert_eq!(transform_selection(SelOp::SwapLayout, "и"), "b");
+        assert_eq!(transform_selection(SelOp::SwapLayout, "j"), "о");
+        assert_eq!(transform_selection(SelOp::SwapLayout, "о"), "j");
+        // Every single-letter selection actually changes (mirror != original).
+        for c in "abcdefghijklmnopqrstuvwxyz".chars() {
+            let m = transform_selection(SelOp::SwapLayout, &c.to_string());
+            assert_ne!(m, c.to_string(), "{c:?} must be replaced");
+        }
+    }
+
     #[test]
     fn foreign_tag_covers_only_our_tag_window() {
         // L-03: an unrelated injector (AutoHotkey, PowerToys, remote access)
