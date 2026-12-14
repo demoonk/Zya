@@ -376,6 +376,29 @@ pub fn plan_manual_move(
         return None;
     };
 
+    // L-55: a single character is mirrored the plain way and the smart Break
+    // cycle is switched off for it. One symbol has no "only the last key was
+    // wrong" reading and no typed text to give back, so every press simply
+    // mirrors the character again — it always changes. The selection gesture
+    // mirrors a selected single character the same way, so a one-letter
+    // selection and a one-letter token behave identically.
+    if token.chars().count() == 1 && token.chars().any(|c| c.is_alphabetic()) {
+        let mirrored = mirror_token(&token);
+        if mirrored != token {
+            let russian_after = mirrored.chars().any(is_cyrillic);
+            return Some(ManualMove {
+                // No cycle record: smart Break is off for a single character.
+                undo: None,
+                from: token,
+                to: mirrored,
+                boundary,
+                russian_after,
+                why: "вручную: зеркало одного символа",
+            });
+        }
+        return None;
+    }
+
     // "Умная отмена" on: the presses cycle smart -> original -> full -> ...
     // reading the recorded text back verbatim. With it off the token is
     // mirrored again, which is its own inverse in the classic scheme.
@@ -385,18 +408,6 @@ pub fn plan_manual_move(
                 return Some(mv);
             }
         }
-    }
-
-    // L-54: a one-letter token is never rewritten by Break. The mirror of a
-    // single key is a Russian one-letter word ("a" -> "ф", "f" -> "а"), and the
-    // same letter can equally be a real word of the layout in use, so the
-    // engine has no way to tell them apart. A one-character selection is the
-    // same story: the user picked exactly one symbol, and replacing it blindly
-    // is the "when one letter is selected, Break always replaces it" bug.
-    // Letters only: the digit-row symbols (";" -> "$") are a different rule
-    // and keep working on a single sign.
-    if token.chars().count() == 1 && token.chars().any(|c| c.is_alphabetic()) {
-        return None;
     }
 
     // Two readings of the same token. The classic one: the whole token was
@@ -1110,35 +1121,42 @@ mod tests {
         );
     }
 
-    /// L-54: a one-letter token is never rewritten. The mirror of a single key
-    /// ("a" -> "ф", "f" -> "а") looks like a Russian one-letter word, but the
-    /// letter can equally be a real word of the layout in use, so Break leaves
-    /// it alone. Two or more characters still mirror. Digit-row symbols are a
-    /// separate rule and still flip.
+    /// L-55: a single character is always mirrored the plain way, and the smart
+    /// Break cycle is switched off for it — every press mirrors it again, so it
+    /// always changes. Two or more characters keep the full smart cycle.
+    /// Digit-row symbols are a separate rule and still flip.
     #[test]
-    fn a_single_letter_is_never_rewritten() {
-        for token in ["a", "f", "r", "b", "j", "ж", "и"] {
+    fn a_single_letter_is_always_mirrored_without_a_cycle() {
+        // Latin -> Cyrillic and back, one press each, and no cycle record.
+        for (token, wanted) in [
+            ("a", "ф"),
+            ("f", "а"),
+            ("r", "к"),
+            ("b", "и"),
+            ("j", "о"),
+        ] {
             let mv = plan_manual_move(
                 token, None, &None, &None, true, true, &believable, &ending_is_letter,
-            );
-            assert!(
-                mv.is_none(),
-                "{token:?} is one letter; Break must not touch it (got {mv:?})"
-            );
-        }
-        // Digits have no other reading, so they stay as they are too.
-        for token in ["1", "5"] {
-            assert!(plan_manual_move(
-                token, None, &None, &None, true, true, &believable, &ending_is_letter,
             )
-            .is_none());
+            .expect("a single letter is mirrored");
+            assert_eq!(mv.from, token);
+            assert_eq!(mv.to, wanted, "{token:?} mirrors to {wanted:?}");
+            assert!(mv.undo.is_none(), "smart Break is off for one symbol");
+            // The next press mirrors it straight back: no cycle, just the mirror.
+            let back = plan_manual_move(
+                wanted, None, &None, &None, true, true, &believable, &ending_is_letter,
+            )
+            .expect("the mirror mirrors back");
+            assert_eq!(back.to, token);
+            assert!(back.undo.is_none());
         }
-        // Two characters are still a token with a reading.
+        // Two characters still go through the full smart cycle.
         let two = plan_manual_move(
             "ab", None, &None, &None, true, true, &believable, &ending_is_letter,
         )
         .expect("two characters still mirror");
         assert_eq!(two.to, "фи");
+        assert!(two.undo.is_some(), "multi-character tokens keep the cycle");
     }
 
     /// Smart Break: "коронавирусаю" is not a word, "коронавируса" is, so only the
