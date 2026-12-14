@@ -1457,10 +1457,20 @@ fn transform_selection(op: SelOp, selection: &str) -> String {
     match op {
         // L-46: the same sign rule as Break — a `,` `.` `;` `:` glued to a letter
         // is the Russian key under it, a sign with a space after it stays a sign.
-        // L-55: a selection is mirrored straight through, with no smart cycle. A
-        // single selected character is therefore always replaced by its mirror,
-        // exactly like a one-letter token in plan_manual_move.
-        SelOp::SwapLayout => crate::layout::mirror_token(selection),
+        // L-55: a selection is mirrored straight through, with no smart cycle.
+        // L-56: a selection of exactly one character is mirrored key by key.
+        // The user picked that symbol on purpose, so a lone `.` is the `ю` key
+        // and becomes `ю` ("кита." with the `.` selected -> "китаю"). The L-46
+        // context rule — a trailing sign is real punctuation — only makes sense
+        // inside a whole token, and mirror_token refuses a sign with no letters
+        // around it, so a single selected sign used to stay a sign.
+        SelOp::SwapLayout => {
+            if selection.chars().count() == 1 {
+                crate::layout::map_word(selection)
+            } else {
+                crate::layout::mirror_token(selection)
+            }
+        }
         SelOp::Upper => selection.to_uppercase(),
         SelOp::Invert => swap_case(selection),
         SelOp::AddWord => selection.to_string(),
@@ -3604,6 +3614,18 @@ mod tests {
             let m = transform_selection(SelOp::SwapLayout, &c.to_string());
             assert_ne!(m, c.to_string(), "{c:?} must be replaced");
         }
+        // L-56: a lone sign is the key under it. Inside the word "кита." the
+        // trailing `.` is real punctuation (L-46), but selected by itself it is
+        // the `ю` key and must become `ю`.
+        assert_eq!(transform_selection(SelOp::SwapLayout, "."), "ю");
+        assert_eq!(transform_selection(SelOp::SwapLayout, ","), "б");
+        assert_eq!(transform_selection(SelOp::SwapLayout, ";"), "ж");
+        assert_eq!(transform_selection(SelOp::SwapLayout, ":"), "Ж");
+        assert_eq!(transform_selection(SelOp::SwapLayout, "'"), "э");
+        assert_eq!(transform_selection(SelOp::SwapLayout, "`"), "ё");
+        // A character with no other layout (a digit, a space) stays as it is.
+        assert_eq!(transform_selection(SelOp::SwapLayout, "5"), "5");
+        assert_eq!(transform_selection(SelOp::SwapLayout, " "), " ");
     }
 
     #[test]
