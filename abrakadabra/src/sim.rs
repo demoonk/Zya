@@ -243,9 +243,9 @@ impl Sim {
         }
     }
 
-    /// Нажатие Break: переключить раскладку последнего слова. Второе нажатие на
-    /// то же слово возвращает текст, который был до первого нажатия — дословно,
-    /// без ещё одного прохода через зеркальную таблицу.
+    /// Нажатие Break: переключить раскладку последнего слова. Цикл: первое —
+    /// умное зеркало, второе — обычное зеркало напечатанного, третье —
+    /// возвращает текст, который был до первого нажатия, дословно.
     pub fn press_break(&mut self, engine: &Engine) {
         let token = if self.word.is_empty() {
             self.run.clone()
@@ -1949,20 +1949,22 @@ mod tests {
         assert!(sim.layout_is_russian(), "the layout goes back with the word");
     }
 
-    /// L-45: the automatic layer rewrote "фактбю" into "факт,.". A second Break on
-    /// a token whose typed form is not a word keeps the classic toggle: the fix
-    /// was right, so giving back the keys would only bring the typo back.
+    /// L-45: the automatic layer rewrote "фактбю" into "факт,.". A token whose
+    /// typed form is not a word never hands the keys back: the cycle runs
+    /// smart -> plain mirror -> the corrected token, so the fix survives every
+    /// press instead of re-importing the typo.
     #[test]
-    fn break_twice_on_a_corrected_typo_keeps_the_fix() {
+    fn break_cycles_on_a_corrected_typo_keep_the_fix() {
         let e = engine();
         let mut sim = Sim::new(false);
         sim.press_text(&e, "afrn,. ");
         assert_eq!(sim.out, "факт,. ", "the punctuation came back on its own");
         sim.press_break(&e);
-        let mirrored = sim.out.clone();
+        assert_eq!(sim.out, "afrn,. ", "the first Break mirrors the fix");
         sim.press_break(&e);
-        assert_ne!(mirrored, sim.out, "the second press is an undo, not a new mirror");
-        assert_eq!(sim.out, "факт,. ", "the undo is the corrected token, not the typo");
+        assert_eq!(sim.out, "afrnбю ", "the second Break is the plain mirror");
+        sim.press_break(&e);
+        assert_eq!(sim.out, "факт,. ", "the third press restores the corrected token, not the typo");
     }
 
     #[test]

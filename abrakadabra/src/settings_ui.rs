@@ -4559,6 +4559,7 @@ unsafe fn detach_hotkey_hook() {
     // Nothing may be left pending: the next modal starts from a clean state.
     PENDING_ASSIGN.store(0, Ordering::Relaxed);
     ASSIGN_IN_FLIGHT.store(false, Ordering::Relaxed);
+    reset_modifiers();
 }
 
 /// Used by the tray shutdown path: the settings window can still be open when
@@ -4900,6 +4901,13 @@ unsafe fn assign_capture(vk: VIRTUAL_KEY, ctrl: bool, alt: bool, shift: bool, wi
 
     match validate_hotkey(field, &spec) {
         Ok(value) => {
+            if let Some(other) = duplicate_hotkey(field, &value, &get_cfg()) {
+                update_status(&format!(
+                    "«{value}» уже назначена на «{}»",
+                    hotkey_action_name(other)
+                ));
+                return;
+            }
             apply_config(|config| match field {
                 "hotkey_undo" => config.hotkey_undo = value.clone(),
                 "hotkey_toggle" => config.hotkey_toggle = value.clone(),
@@ -4938,26 +4946,26 @@ const VK_WIN_LEFT: VIRTUAL_KEY = VIRTUAL_KEY(0x5B);
 const VK_WIN_RIGHT: VIRTUAL_KEY = VIRTUAL_KEY(0x5C);
 
 // Lock-free modifier state: the keyboard hook runs on the settings thread and
-// must never wait on a mutex the UI thread could be holding. One counter per
-// virtual key keeps both halves of Ctrl/Alt/Shift correct.
-static MODIFIER_COUNTS: [AtomicUsize; 256] = [const { AtomicUsize::new(0) }; 256];
+// must never wait on a mutex the UI thread could be holding. A plain down/up
+// flag per virtual key: a held modifier repeats its keydown, and a counter
+// would need one keyup per repeat, so a single release left it "held" forever
+// and every later combination gained a phantom Alt/Ctrl/Shift.
+static MODIFIER_STATE: [AtomicBool; 256] = [const { AtomicBool::new(false) }; 256];
 
 fn set_modifier(vk: VIRTUAL_KEY, down: bool) {
-    let slot = &MODIFIER_COUNTS[(vk.0 as usize) & 0xFF];
-    if down {
-        slot.fetch_add(1, Ordering::Relaxed);
-    } else {
-        // An up-event for a key that was never seen must not wrap the counter to
-        // usize::MAX, which would keep the modifier "held" forever.
-        let held = slot.load(Ordering::Relaxed);
-        if held > 0 {
-            slot.store(held - 1, Ordering::Relaxed);
-        }
-    }
+    MODIFIER_STATE[(vk.0 as usize) & 0xFF].store(down, Ordering::Relaxed);
 }
 
 fn modifier_down(vk: VIRTUAL_KEY) -> bool {
-    MODIFIER_COUNTS[(vk.0 as usize) & 0xFF].load(Ordering::Relaxed) > 0
+    MODIFIER_STATE[(vk.0 as usize) & 0xFF].load(Ordering::Relaxed)
+}
+
+/// Drop every modifier flag. A key released while the hook was detached (the
+/// modal closed under a held Alt) must not leak into the next assignment.
+fn reset_modifiers() {
+    for slot in &MODIFIER_STATE {
+        slot.store(false, Ordering::Relaxed);
+    }
 }
 
 fn capture_spec(vk: VIRTUAL_KEY, ctrl: bool, alt: bool, shift: bool, win: bool) -> String {
@@ -5053,6 +5061,63 @@ fn system_hotkeys() -> &'static [&'static str] {
         "ctrl+shift+esc",
         "win+tab",
     ]
+}
+
+/// The two halves of one gesture may share a combination (that is the default
+/// for Break): the gesture tries the selection first and falls back to the last
+/// token. A combination bound to two *different* gestures is resolved by the
+/// hook's check order, silently, so `assign_capture` refuses it here instead.
+fn pair_mate(field: &str) -> Option<&'static str> {
+    Some(match field {
+        "hotkey_last" => "hotkey_selection",
+        "hotkey_selection" => "hotkey_last",
+        "hotkey_upper" => "hotkey_upper_last",
+        "hotkey_upper_last" => "hotkey_upper",
+        "hotkey_invert" => "hotkey_invert_last",
+        "hotkey_invert_last" => "hotkey_invert",
+        _ => return None,
+    })
+}
+
+fn hotkey_action_name(field: &str) -> &'static str {
+    HOTKEY_WORD_ACTIONS
+        .into_iter()
+        .chain(HOTKEY_SEL_ACTIONS)
+        .find(|(_, f, _)| *f == field)
+        .map(|(name, _, _)| name)
+        .unwrap_or("?")
+}
+
+/// All hotkey fields with their current values, for duplicate checks.
+fn hotkey_fields(config: &Config) -> Vec<(&'static str, String)> {
+    [
+        "hotkey_undo",
+        "hotkey_toggle",
+        "hotkey_last",
+        "hotkey_selection",
+        "hotkey_upper",
+        "hotkey_upper_last",
+        "hotkey_invert",
+        "hotkey_invert_last",
+        "hotkey_add_word",
+    ]
+    .iter()
+    .map(|f| (*f, hotkey_value(config, f)))
+    .collect()
+}
+
+/// The field another gesture already holds this combination under, or `None`
+/// when it is free (or only shared with its own pair-mate). Unparsable values
+/// (bare "alt") are skipped: `validate_hotkey` owns that rule.
+fn duplicate_hotkey(field: &str, spec: &str, config: &Config) -> Option<&'static str> {
+    let wanted = crate::win::parse_hotkey(spec)?;
+    hotkey_fields(config).into_iter().find_map(|(other, value)| {
+        if other == field || pair_mate(field) == Some(other) {
+            return None;
+        }
+        let parsed = crate::win::parse_hotkey(&value)?;
+        (parsed == wanted).then_some(other)
+    })
 }
 
 // ---------------------------------------------------------------------------
@@ -6509,17 +6574,21 @@ mod tests {
     }
 
     #[test]
-    fn modifier_tracking_never_wraps_to_a_stuck_key() {
-        // An up-event for a modifier that was never pressed used to leave the
-        // count at usize::MAX, so every later combination looked like it had Ctrl.
-        set_modifier(VK_RCONTROL, false);
-        assert!(!modifier_down(VK_RCONTROL));
+    fn modifier_tracking_is_idempotent_under_auto_repeat() {
+        // A held modifier repeats its keydown: one keyup must clear it, or
+        // every later combination gains a phantom Alt/Ctrl/Shift.
         set_modifier(VK_LCONTROL, true);
         set_modifier(VK_LCONTROL, true);
-        set_modifier(VK_LCONTROL, false);
-        assert!(modifier_down(VK_LCONTROL));
         set_modifier(VK_LCONTROL, false);
         assert!(!modifier_down(VK_LCONTROL));
+        // The reported case: Alt held long enough to repeat, then released.
+        set_modifier(VK_LMENU, true);
+        set_modifier(VK_LMENU, true);
+        set_modifier(VK_LMENU, false);
+        assert!(!modifier_down(VK_LMENU));
+        // An up-event for a key that was never pressed is a no-op.
+        set_modifier(VK_RCONTROL, false);
+        assert!(!modifier_down(VK_RCONTROL));
     }
 
     #[test]
@@ -6708,5 +6777,33 @@ mod tests {
         assert_eq!(lexicon.ru_count(), base.ru_count() + 1);
         assert_eq!(lexicon.en_count(), base.en_count() + 1);
         assert_eq!(conflict_label(&lexicon.conflicts(), 6), conflict_label(&base.conflicts(), 6));
+    }
+
+    #[test]
+    fn duplicate_hotkey_rejects_other_gestures_but_not_pair_mates() {
+        // Defaults: break on both halves of the swap gesture, ctrl+break on
+        // both halves of upper, ctrl+alt+p on the toggle.
+        let cfg = crate::engine::Config::default();
+        // The intended dual assignment: both halves of one gesture.
+        assert_eq!(duplicate_hotkey("hotkey_last", "break", &cfg), None);
+        assert_eq!(duplicate_hotkey("hotkey_upper", "ctrl+break", &cfg), None);
+        // A fresh combination is free.
+        assert_eq!(duplicate_hotkey("hotkey_last", "f2", &cfg), None);
+        // The same combination on a different gesture is a conflict, however
+        // the modifiers are written.
+        assert_eq!(
+            duplicate_hotkey("hotkey_selection", "ctrl+break", &cfg),
+            Some("hotkey_upper")
+        );
+        assert_eq!(
+            duplicate_hotkey("hotkey_upper_last", "shift+break", &cfg),
+            Some("hotkey_invert")
+        );
+        assert_eq!(
+            duplicate_hotkey("hotkey_add_word", "alt+ctrl+p", &cfg),
+            Some("hotkey_toggle")
+        );
+        // Bare "alt" is not a combination; validate_hotkey owns that rule.
+        assert_eq!(duplicate_hotkey("hotkey_toggle", "alt", &cfg), None);
     }
 }
